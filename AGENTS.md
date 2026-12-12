@@ -29,10 +29,15 @@ Production-grade, fault-tolerant PDF RAG system evaluated against `Salesforce/Un
 ## Quick commands
 
 ```bash
-# Install / sync dependencies (once pyproject.toml is added)
-uv sync
+# Install / sync dependencies
+uv sync --frozen
 
-# Lint & test (once configured)
+# Lint, typecheck, boundary check, and unit tests
 uv run ruff check .
-uv run pytest
+uv run basedpyright
+python3 scripts/check-boundaries.py
+uv run pytest -v
+
+# Verify pr-gate payload matrix
+scripts/test-pr-gate.sh
 ```
