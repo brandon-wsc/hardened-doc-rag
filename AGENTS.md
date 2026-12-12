@@ -24,7 +24,7 @@ Production-grade, fault-tolerant PDF RAG system evaluated against `Salesforce/Un
 
 - Integration branch: `main` (on-demand `release/vX.Y`; hotfixes cherry-picked back to `main`).
 - Squash merge PRs; ASCII-only Conventional Commit PR titles (`type(scope): summary`, <=72 chars).
-- Run `/bstack-open-pr` (includes `/bstack-code-review` `HEAD` stamp). Never auto-merge.
+- Run `/bstack-open-pr` (includes `/bstack-code-review`, which writes a v2 diff-bound receipt via `pr-gate-stamp.sh <base>`). Never auto-merge.
 
 ## Quick commands
 

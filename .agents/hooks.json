@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "./hooks/pr-gate.sh",
+            "command": "if [ -x .agents/hooks/pr-gate.sh ]; then .agents/hooks/pr-gate.sh; elif [ -x ./hooks/pr-gate.sh ]; then ./hooks/pr-gate.sh; else printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"pr-gate: hook script is missing or not executable.\"}'; fi",
             "timeout": 10
           }
         ]
