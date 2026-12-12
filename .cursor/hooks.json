@@ -3,7 +3,8 @@
   "hooks": {
     "beforeShellExecution": [
       {
-        "command": ".agents/hooks/pr-gate.sh"
+        "command": ".agents/hooks/pr-gate.sh",
+        "failClosed": true
       }
     ]
   }
