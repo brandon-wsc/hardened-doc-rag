@@ -1,0 +1,246 @@
+"""Unit tests proving core structural invariants without live DB or network calls."""
+
+from __future__ import annotations
+
+from uuid import uuid4
+
+import pytest
+from datasketch import MinHashLSH
+from pydantic import ValidationError
+
+from hardened_doc_rag.corpus import (
+    MINHASH_LSH_THRESHOLD,
+    MINHASH_NUM_PERM,
+    ExtractedRawPage,
+    build_minhash,
+    chunk_preserving_tables,
+    compute_sha256,
+    deserialize_minhash,
+    evaluate_refusal_gate,
+    inspect_page,
+)
+from hardened_doc_rag.types import (
+    PROFILES,
+    ChunkId,
+    CitedAnswer,
+    CleanedPage,
+    DocId,
+    DomainId,
+    GroundedEvidence,
+    PdfSource,
+    ProfileName,
+    QuarantinedPage,
+    QuarantineReason,
+    RefusalReason,
+    RefusedRetrieval,
+    RelevanceThresholds,
+    ScoredChunk,
+    Sha256Hex,
+    StagingId,
+)
+
+
+def _sample_source() -> PdfSource:
+    return PdfSource(
+        doc_id=DocId("10k_2024"),
+        domain=DomainId("finance"),
+        raw_bytes=b"%PDF-1.4 fake bytes",
+    )
+
+
+def _sample_chunk(
+    *,
+    doc_id: str = "10k_2024",
+    page_number: int = 12,
+    dense: float = 0.72,
+    bm25: float = 0.30,
+    rrf: float = 0.032,
+) -> ScoredChunk:
+    return ScoredChunk(
+        chunk_id=ChunkId(uuid4()),
+        doc_id=DocId(doc_id),
+        page_number=page_number,
+        domain=DomainId("finance"),
+        has_table=True,
+        content="| Segment | Revenue |\n| --- | --- |\n| Cloud | $10B |",
+        dense_similarity=dense,
+        bm25_score=bm25,
+        rrf_score=rrf,
+    )
+
+
+class TestQuarantineGate:
+    def test_empty_page_is_quarantined(self) -> None:
+        source = _sample_source()
+        outcome = inspect_page(
+            ExtractedRawPage(page_number=1, markdown="   \n\t  ", parser_used="docling"),
+            source=source,
+            file_sha256=compute_sha256(source.raw_bytes),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            exact_seen=set(),
+        )
+        assert isinstance(outcome, QuarantinedPage)
+        assert outcome.reason == QuarantineReason.EMPTY_PAGE
+
+    def test_garbled_encoding_is_quarantined_in_v3_but_passes_v1(self) -> None:
+        source = _sample_source()
+        garbled = "Revenue report " + ("\ufffd" * 20) + " for fiscal year 2024."
+        raw = ExtractedRawPage(page_number=2, markdown=garbled, parser_used="pymupdf_pdfplumber")
+        file_sha = compute_sha256(source.raw_bytes)
+
+        v3_outcome = inspect_page(
+            raw,
+            source=source,
+            file_sha256=file_sha,
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            exact_seen=set(),
+        )
+        assert isinstance(v3_outcome, QuarantinedPage)
+        assert v3_outcome.reason == QuarantineReason.CORRUPTED_ENCODING
+
+        v1_outcome = inspect_page(
+            raw,
+            source=source,
+            file_sha256=file_sha,
+            profile=PROFILES[ProfileName.V1_NAIVE],
+            exact_seen=set(),
+        )
+        assert isinstance(v1_outcome, CleanedPage)
+
+    def test_exact_and_near_duplicate_pages_are_quarantined(self) -> None:
+        source = _sample_source()
+        file_sha = compute_sha256(source.raw_bytes)
+        profile = PROFILES[ProfileName.V3_HARDENED]
+        text = (
+            "Consolidated statements of operations for the fiscal year ended December 31, 2024. "
+            "Total operating revenue increased by 14 percent year over year across all reporting segments."
+        )
+        exact_seen: set[Sha256Hex] = set()
+        lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
+
+        first = inspect_page(
+            ExtractedRawPage(page_number=1, markdown=text, parser_used="docling"),
+            source=source,
+            file_sha256=file_sha,
+            profile=profile,
+            exact_seen=exact_seen,
+            lsh_index=lsh,
+        )
+        assert isinstance(first, CleanedPage)
+        assert first.minhash_signature is not None
+        exact_seen.add(first.content_sha256)
+        lsh.insert(str(first.staging_id), deserialize_minhash(first.minhash_signature))
+
+        exact_dup = inspect_page(
+            ExtractedRawPage(page_number=2, markdown=text, parser_used="docling"),
+            source=source,
+            file_sha256=file_sha,
+            profile=profile,
+            exact_seen=exact_seen,
+            lsh_index=lsh,
+        )
+        assert isinstance(exact_dup, QuarantinedPage)
+        assert exact_dup.reason == QuarantineReason.EXACT_DUPLICATE
+
+        near_text = text + " Note 1."
+        near_dup = inspect_page(
+            ExtractedRawPage(page_number=3, markdown=near_text, parser_used="docling"),
+            source=source,
+            file_sha256=file_sha,
+            profile=profile,
+            exact_seen=exact_seen,
+            lsh_index=lsh,
+        )
+        assert isinstance(near_dup, QuarantinedPage)
+        assert near_dup.reason == QuarantineReason.NEAR_DUPLICATE
+        assert build_minhash(text).jaccard(build_minhash(near_text)) >= MINHASH_LSH_THRESHOLD
+
+
+class TestTablePreservingChunking:
+    def test_oversized_markdown_table_is_never_split(self) -> None:
+        rows = [f"| Row {i} | ${i * 100}M | +{i}% |" for i in range(1, 35)]
+        table_md = "\n".join(["| Metric | FY2024 | YoY |", "| --- | --- | --- |", *rows])
+        markdown = f"## Segment Results\n\nIntro paragraph before table.\n\n{table_md}\n\nClosing note."
+
+        page = CleanedPage(
+            staging_id=StagingId(uuid4()),
+            doc_id=DocId("10k_2024"),
+            domain=DomainId("finance"),
+            page_number=7,
+            file_sha256=compute_sha256(b"file"),
+            content_sha256=compute_sha256(markdown.encode("utf-8")),
+            markdown=markdown,
+        )
+
+        # Force tight token limit smaller than the table itself
+        chunks = chunk_preserving_tables(page, max_tokens=25, prose_overlap_tokens=5)
+        table_chunks = [c for c in chunks if c.has_table]
+
+        assert len(table_chunks) == 1
+        assert table_chunks[0].oversized_table is True
+        assert table_md in table_chunks[0].content
+        assert "## Segment Results" in table_chunks[0].content
+
+
+class TestDeterministicRefusalGate:
+    def test_low_dense_and_low_bm25_short_circuits_before_llm(self) -> None:
+        thresholds = RelevanceThresholds(
+            min_dense_similarity=0.35,
+            lexical_rescue_dense_floor=0.22,
+            lexical_rescue_min_bm25=0.15,
+        )
+        ood_chunk = _sample_chunk(dense=0.18, bm25=0.02, rrf=0.032)
+
+        decision = evaluate_refusal_gate("How do I bake sourdough bread?", [ood_chunk], thresholds)
+        assert isinstance(decision, RefusedRetrieval)
+        assert decision.reason == RefusalReason.BELOW_RELEVANCE_THRESHOLD
+
+    def test_lexical_rescue_allows_exact_financial_term_match(self) -> None:
+        thresholds = RelevanceThresholds(
+            min_dense_similarity=0.35,
+            lexical_rescue_dense_floor=0.22,
+            lexical_rescue_min_bm25=0.15,
+        )
+        chunk = _sample_chunk(dense=0.26, bm25=0.40, rrf=0.031)
+
+        decision = evaluate_refusal_gate("ASC 606 deferred revenue", [chunk], thresholds)
+        assert isinstance(decision, GroundedEvidence)
+
+    def test_grounded_evidence_type_rejects_sub_threshold_construction(self) -> None:
+        thresholds = RelevanceThresholds(min_dense_similarity=0.35)
+        low_chunk = _sample_chunk(dense=0.10, bm25=0.0)
+
+        with pytest.raises(ValueError, match="GroundedEvidence invariant violated"):
+            GroundedEvidence(
+                query="out of domain",
+                chunks=(low_chunk,),
+                max_dense_similarity=0.10,
+                max_bm25_score=0.0,
+                top_rrf_score=0.032,
+                thresholds=thresholds,
+                gate_bypassed=False,
+            )
+
+
+class TestCitedAnswerValidation:
+    def test_rejects_hallucinated_page_citation(self) -> None:
+        payload = {
+            "answer": "Cloud revenue was $10B.",
+            "citations": [{"doc_id": "10k_2024", "page_number": 99, "quote": "Cloud $10B"}],
+        }
+        with pytest.raises(ValidationError, match="Hallucinated citation"):
+            CitedAnswer.model_validate(
+                payload,
+                context={"allowed_pages": frozenset({("10k_2024", 12)})},
+            )
+
+    def test_accepts_grounded_page_citation(self) -> None:
+        payload = {
+            "answer": "Cloud revenue was $10B.",
+            "citations": [{"doc_id": "10k_2024", "page_number": 12, "quote": "Cloud $10B"}],
+        }
+        cited = CitedAnswer.model_validate(
+            payload,
+            context={"allowed_pages": frozenset({("10k_2024", 12)})},
+        )
+        assert cited.citations[0].page_number == 12
