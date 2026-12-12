@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "exec",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".agents/hooks/pr-gate.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

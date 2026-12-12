@@ -1,0 +1,38 @@
+# Agent brief — hardened-doc-rag
+
+Short map for coding agents. Prefer these sources over inventing parallel docs or shapes. Do not copy these rules into `.cursor/rules` or `CLAUDE.md`.
+
+## What this is
+
+Production-grade, fault-tolerant PDF RAG system evaluated against `Salesforce/UniDoc-Bench` (starting with the `finance` subset). Built with Python 3.11+ (`uv`), FastAPI + Pydantic v2, PostgreSQL (`pgvector` + `tsvector`), native LLM SDKs, and Chainlit mounted on FastAPI.
+
+## Single sources of truth
+
+| Concern | Authority | Notes |
+|---------|-----------|-------|
+| Domain glossary | [`CONTEXT.md`](CONTEXT.md) | Terms only — no implementation |
+| Active decisions (ADR) | [`docs/adr/`](docs/adr/) | Active decisions only (git keeps history); ADR changes (create/rewrite/delete) require human approval |
+
+## Hard boundaries
+
+1. **No black-box RAG frameworks** — use native LLM SDKs with Structured Outputs + Pydantic v2 validation directly (no LangChain / LlamaIndex).
+2. **Quarantine before indexing** — corrupted or unparseable pages route to `doc_staging` with status `QUARANTINED` and a reason; they must never enter `document_chunks`.
+3. **Table-preserving chunking** — never split chunks inside a Markdown table.
+4. **Deterministic refusal gate** — queries below the relevance score threshold short-circuit before LLM generation.
+
+## Branching & PRs
+
+- Integration branch: `main` (on-demand `release/vX.Y`; hotfixes cherry-picked back to `main`).
+- Squash merge PRs; ASCII-only Conventional Commit PR titles (`type(scope): summary`, <=72 chars).
+- Run `/bstack-open-pr` (includes `/bstack-code-review` `HEAD` stamp). Never auto-merge.
+
+## Quick commands
+
+```bash
+# Install / sync dependencies (once pyproject.toml is added)
+uv sync
+
+# Lint & test (once configured)
+uv run ruff check .
+uv run pytest
+```

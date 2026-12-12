@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  conventions:
+    name: Branch + PR title conventions
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Head branch is Conventional Branch
+        run: |
+          branch='${{ github.head_ref }}'
+          if printf '%s' "$branch" | grep -qxE 'main|master|dev|develop'; then
+            exit 0
+          fi
+          if ! printf '%s' "$branch" | grep -qE '^(feat|feature|bugfix|fix|hotfix|release|chore)/[a-z0-9]+([.-][a-z0-9]+)*$'; then
+            echo "::error::branch '$branch' must match (feat|feature|bugfix|fix|hotfix|release|chore)/lowercase-hyphen-slug"
+            exit 1
+          fi
+      - name: PR title is Conventional Commit, ASCII-only, <=72 chars
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if ! printf '%s' "$PR_TITLE" | grep -qE '^(feat|fix|refactor|docs|chore|test|ci|perf)\([a-z0-9._/-]+\)!?: [a-z0-9].{0,70}$'; then
+            echo "::error::PR title must match type(scope): summary (<=72 chars)"
+            exit 1
+          fi
+          if [ "${#PR_TITLE}" -gt 72 ]; then
+            echo "::error::PR title must be <=72 chars (got ${#PR_TITLE})"
+            exit 1
+          fi
+          if printf '%s' "$PR_TITLE" | LC_ALL=C grep -q '[^ -~]'; then
+            echo "::error::PR title must be ASCII-only (put CJK/emoji in the body)"
+            exit 1
+          fi
+
+  secrets:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
