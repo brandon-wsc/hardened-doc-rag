@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, "release/**"]
   pull_request:
+    types: [opened, synchronize, reopened, edited]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -16,13 +17,15 @@ jobs:
     if: github.event_name == 'pull_request'
     steps:
       - name: Head branch is Conventional Branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          branch='${{ github.head_ref }}'
+          branch=$HEAD_REF
           if printf '%s' "$branch" | grep -qxE 'main|master|dev|develop'; then
             exit 0
           fi
           if ! printf '%s' "$branch" | grep -qE '^(feat|feature|bugfix|fix|hotfix|release|chore)/[a-z0-9]+([.-][a-z0-9]+)*$'; then
-            echo "::error::branch '$branch' must match (feat|feature|bugfix|fix|hotfix|release|chore)/lowercase-hyphen-slug"
+            echo "::error::branch '$branch' must use lowercase alphanumeric segments separated by hyphens or dots"
             exit 1
           fi
       - name: PR title is Conventional Commit, ASCII-only, <=72 chars
@@ -41,6 +44,33 @@ jobs:
             echo "::error::PR title must be ASCII-only (put CJK/emoji in the body)"
             exit 1
           fi
+
+  pr_gate:
+    name: pr-gate payload matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run pr-gate payload matrix
+        run: scripts/test-pr-gate.sh
+
+  python_quality:
+    name: Python lint, typecheck, boundaries, and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
+      - name: Lint (ruff)
+        run: uv run ruff check .
+      - name: Typecheck (basedpyright)
+        run: uv run basedpyright
+      - name: Mechanical boundary lint
+        run: python3 scripts/check-boundaries.py
+      - name: Unit tests (pytest)
+        run: uv run pytest -v
 
   secrets:
     name: gitleaks
