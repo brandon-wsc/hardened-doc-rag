@@ -1,0 +1,61 @@
+"""Boundary configuration parsed once at startup via Pydantic Settings."""
+
+from __future__ import annotations
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from hardened_doc_rag.types import VECTOR_DIMENSIONS, RelevanceThresholds
+
+
+class AppSettings(BaseSettings):
+    """Validated runtime configuration supporting OpenAI and OpenRouter endpoints."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_url: str = Field(
+        default="postgresql://rag:rag_dev_password@localhost:5432/hardened_doc_rag"
+    )
+
+    # OpenAI-compatible LLM configuration (works with OpenRouter via OPENAI_BASE_URL)
+    openai_api_key: str = Field(default="")
+    openai_base_url: str = Field(default="https://openrouter.ai/api/v1")
+    llm_model: str = Field(default="openai/gpt-4o-mini")
+
+    # Optional separate embedding endpoint (falls back to openai_api_key / openai_base_url)
+    embedding_api_key: str | None = Field(default=None)
+    embedding_base_url: str | None = Field(default=None)
+    embedding_model: str = Field(default="openai/text-embedding-3-small")
+    embedding_dimensions: int = Field(default=VECTOR_DIMENSIONS)
+
+    # Access control & demo rate limits
+    magic_token: str = Field(default="")
+    session_secret: str = Field(default="")
+    per_session_limit: int = Field(default=15, ge=1)
+    per_session_window_seconds: int = Field(default=600, ge=1)
+    daily_global_budget: int = Field(default=150, ge=1)
+
+    # Deterministic refusal gate thresholds
+    min_dense_similarity: float = Field(default=0.35, ge=0.0, le=1.0)
+    lexical_rescue_dense_floor: float = Field(default=0.22, ge=0.0, le=1.0)
+    lexical_rescue_min_bm25: float = Field(default=0.15, ge=0.0)
+
+    @property
+    def resolved_embedding_api_key(self) -> str:
+        return self.embedding_api_key or self.openai_api_key
+
+    @property
+    def resolved_embedding_base_url(self) -> str:
+        return self.embedding_base_url or self.openai_base_url
+
+    @property
+    def relevance_thresholds(self) -> RelevanceThresholds:
+        return RelevanceThresholds(
+            min_dense_similarity=self.min_dense_similarity,
+            lexical_rescue_dense_floor=self.lexical_rescue_dense_floor,
+            lexical_rescue_min_bm25=self.lexical_rescue_min_bm25,
+        )

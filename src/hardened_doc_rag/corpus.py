@@ -1,0 +1,1189 @@
+"""Deep Corpus module owning document lifecycle, quarantine, chunking, and hybrid retrieval.
+
+All storage invariants, PDF fallback extraction, MinHash deduplication, table-preserving
+chunking, and deterministic refusal gating stay behind this module interface.
+Pure domain transforms are exported for direct, mock-free unit testing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+import struct
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol
+from uuid import uuid4
+
+from datasketch import MinHash, MinHashLSH
+
+from hardened_doc_rag.types import (
+    PROFILES,
+    VECTOR_DIMENSIONS,
+    ChunkId,
+    CleanedPage,
+    DocId,
+    DomainId,
+    GroundedEvidence,
+    ModelProvider,
+    PageOutcome,
+    PdfSource,
+    ProfileConfig,
+    ProfileName,
+    QuarantinedPage,
+    QuarantineReason,
+    RefusalReason,
+    RefusedRetrieval,
+    RelevanceThresholds,
+    RetrievalDecision,
+    ScoredChunk,
+    SearchFilter,
+    Sha256Hex,
+    StagingId,
+    VerifiedChunk,
+)
+
+__all__ = [
+    "Corpus",
+    "CorpusStatusSummary",
+    "DocumentIngestStatus",
+    "ExtractedRawPage",
+    "HeadingBlock",
+    "IngestReport",
+    "MarkdownBlock",
+    "ProseBlock",
+    "QuarantineRecord",
+    "TableBlock",
+    "build_minhash",
+    "chunk_naive_fixed",
+    "chunk_preserving_tables",
+    "compute_sha256",
+    "deserialize_minhash",
+    "evaluate_refusal_gate",
+    "inspect_page",
+    "parse_markdown_blocks",
+    "serialize_minhash",
+]
+
+MINHASH_NUM_PERM = 128
+MINHASH_LSH_THRESHOLD = 0.85
+MINHASH_SCHEME = "affine64"
+MIN_TEXT_CHARS = 40
+MAX_GARBLED_RATIO = 0.05
+
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
+
+_HYBRID_SQL = """
+WITH filtered AS (
+    SELECT chunk_id, doc_id, page_number, domain, has_table, content, embedding, content_tsv
+    FROM document_chunks
+    WHERE profile = %s
+      AND (%s::text IS NULL OR domain = %s)
+      AND (%s::text IS NULL OR doc_id = %s)
+      AND (%s::boolean IS NULL OR has_table = %s)
+),
+dense AS (
+    SELECT
+        chunk_id,
+        ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS dense_rank
+    FROM filtered
+    ORDER BY embedding <=> %s::vector ASC
+    LIMIT %s
+),
+lexical AS (
+    SELECT
+        chunk_id,
+        ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) AS bm25_score,
+        ROW_NUMBER() OVER (
+            ORDER BY ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) DESC
+        ) AS lexical_rank
+    FROM filtered
+    WHERE content_tsv @@ websearch_to_tsquery('english', %s)
+    ORDER BY bm25_score DESC
+    LIMIT %s
+),
+combined AS (
+    SELECT
+        COALESCE(d.chunk_id, l.chunk_id) AS chunk_id,
+        COALESCE(l.bm25_score, 0.0) AS bm25_score,
+        d.dense_rank,
+        l.lexical_rank,
+        (
+            COALESCE(1.0 / (%s + d.dense_rank), 0.0)
+            + COALESCE(1.0 / (%s + l.lexical_rank), 0.0)
+        ) AS rrf_score
+    FROM dense d
+    FULL OUTER JOIN lexical l USING (chunk_id)
+)
+SELECT
+    f.chunk_id,
+    f.doc_id,
+    f.page_number,
+    f.domain,
+    f.has_table,
+    f.content,
+    1.0 - (f.embedding <=> %s::vector) AS dense_similarity,
+    c.bm25_score,
+    c.dense_rank,
+    c.lexical_rank,
+    c.rrf_score
+FROM combined c
+JOIN filtered f USING (chunk_id)
+ORDER BY c.rrf_score DESC, f.chunk_id ASC
+LIMIT %s;
+"""
+
+_DENSE_ONLY_SQL = """
+SELECT
+    chunk_id,
+    doc_id,
+    page_number,
+    domain,
+    has_table,
+    content,
+    1.0 - (embedding <=> %s::vector) AS dense_similarity,
+    0.0::double precision AS bm25_score,
+    ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS dense_rank,
+    NULL::bigint AS lexical_rank,
+    1.0 - (embedding <=> %s::vector) AS rrf_score
+FROM document_chunks
+WHERE profile = %s
+  AND (%s::text IS NULL OR domain = %s)
+  AND (%s::text IS NULL OR doc_id = %s)
+  AND (%s::boolean IS NULL OR has_table = %s)
+ORDER BY embedding <=> %s::vector ASC
+LIMIT %s;
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentIngestStatus:
+    doc_id: DocId
+    file_sha256: Sha256Hex
+    skipped_idempotent: bool
+    indexed_pages: int
+    quarantined_pages: int
+    chunks_written: int
+    quarantine_breakdown: dict[QuarantineReason, int]
+
+
+@dataclass(frozen=True, slots=True)
+class IngestReport:
+    profile: ProfileName
+    documents: tuple[DocumentIngestStatus, ...]
+
+    @property
+    def total_indexed_pages(self) -> int:
+        return sum(d.indexed_pages for d in self.documents)
+
+    @property
+    def total_quarantined_pages(self) -> int:
+        return sum(d.quarantined_pages for d in self.documents)
+
+
+@dataclass(frozen=True, slots=True)
+class QuarantineRecord:
+    staging_id: StagingId
+    doc_id: DocId
+    page_number: int
+    domain: DomainId
+    reason: QuarantineReason
+    detail: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class CorpusStatusSummary:
+    profile: ProfileName
+    indexed_pages: int
+    quarantined_pages: int
+    total_chunks: int
+    table_chunks: int
+    recent_quarantines: tuple[QuarantineRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractedRawPage:
+    page_number: int
+    markdown: str
+    parser_used: str  # "docling" | "pymupdf_pdfplumber"
+
+
+class PdfExtractor(Protocol):
+    async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class HeadingBlock:
+    level: int
+    raw_markdown: str
+
+
+@dataclass(frozen=True, slots=True)
+class TableBlock:
+    """Atomic Markdown pipe table; never split across chunks."""
+
+    raw_markdown: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProseBlock:
+    raw_markdown: str
+
+
+MarkdownBlock = HeadingBlock | TableBlock | ProseBlock
+
+
+# ---------------------------------------------------------------------------
+# Pure domain transforms (zero DB / network / framework dependencies)
+# ---------------------------------------------------------------------------
+
+
+def compute_sha256(data: bytes) -> Sha256Hex:
+    return Sha256Hex(hashlib.sha256(data).hexdigest())
+
+
+def build_minhash(text: str, *, num_perm: int = MINHASH_NUM_PERM) -> MinHash:
+    """Build a deterministic MinHash over 5-word shingles (or individual words if short)."""
+    mh = MinHash(num_perm=num_perm, scheme=MINHASH_SCHEME)
+    words = [w.lower() for w in _WORD_RE.findall(text)]
+    if len(words) < 5:
+        shingles = words or [""]
+    else:
+        shingles = [" ".join(words[i : i + 5]) for i in range(len(words) - 4)]
+    for shingle in shingles:
+        mh.update(shingle.encode("utf-8"))
+    return mh
+
+
+def serialize_minhash(mh: MinHash) -> bytes:
+    values = [int(v) for v in mh.hashvalues]
+    return struct.pack(f">{len(values)}Q", *values)
+
+
+def deserialize_minhash(blob: bytes, *, num_perm: int = MINHASH_NUM_PERM) -> MinHash:
+    values = struct.unpack(f">{num_perm}Q", blob)
+    return MinHash(num_perm=num_perm, hashvalues=list(values), scheme=MINHASH_SCHEME)
+
+
+def _garbled_char_ratio(text: str) -> float:
+    non_ws = [ch for ch in text if not ch.isspace()]
+    if not non_ws:
+        return 1.0
+    bad = sum(1 for ch in non_ws if ch == "\ufffd" or (ord(ch) < 32 and ch not in "\t\n\r"))
+    return bad / len(non_ws)
+
+
+def _is_pipe_row(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.count("|") >= 2
+
+
+def _has_malformed_table(markdown: str) -> bool:
+    """Detect pipe-table separator rows that have no preceding pipe header row."""
+    lines = markdown.splitlines()
+    for idx, line in enumerate(lines):
+        if _TABLE_SEP_RE.match(line) and (idx == 0 or not _is_pipe_row(lines[idx - 1])):
+            return True
+    return False
+
+
+def _estimate_tokens(text: str) -> int:
+    return max(1, len(text.split()))
+
+
+def parse_markdown_blocks(markdown: str) -> list[MarkdownBlock]:
+    """Segment Markdown into Heading, indivisible Table, and Prose blocks."""
+    lines = markdown.splitlines()
+    blocks: list[MarkdownBlock] = []
+    prose_buf: list[str] = []
+    idx = 0
+
+    def flush_prose() -> None:
+        if prose_buf:
+            text = "\n".join(prose_buf).strip()
+            if text:
+                blocks.append(ProseBlock(raw_markdown=text))
+            prose_buf.clear()
+
+    while idx < len(lines):
+        line = lines[idx]
+        if not line.strip():
+            flush_prose()
+            idx += 1
+            continue
+
+        heading_match = _HEADING_RE.match(line.strip())
+        if heading_match:
+            flush_prose()
+            blocks.append(HeadingBlock(level=len(heading_match.group(1)), raw_markdown=line.strip()))
+            idx += 1
+            continue
+
+        if _is_pipe_row(line) and idx + 1 < len(lines) and _TABLE_SEP_RE.match(lines[idx + 1]):
+            flush_prose()
+            table_lines = [line.rstrip(), lines[idx + 1].rstrip()]
+            idx += 2
+            while idx < len(lines) and _is_pipe_row(lines[idx]):
+                table_lines.append(lines[idx].rstrip())
+                idx += 1
+            blocks.append(TableBlock(raw_markdown="\n".join(table_lines)))
+            continue
+
+        prose_buf.append(line.rstrip())
+        idx += 1
+
+    flush_prose()
+    return blocks
+
+
+def _split_prose_text(text: str, max_tokens: int, overlap_tokens: int) -> list[str]:
+    words = text.split()
+    if len(words) <= max_tokens:
+        return [text]
+    step = max(1, max_tokens - overlap_tokens)
+    return [" ".join(words[i : i + max_tokens]) for i in range(0, len(words), step)]
+
+
+class _ChunkAccumulator:
+    """Internal stateful packer for chunk_preserving_tables."""
+
+    def __init__(self, page: CleanedPage, *, max_tokens: int) -> None:
+        self._page = page
+        self._max_tokens = max_tokens
+        self.chunks: list[VerifiedChunk] = []
+        self._parts: list[str] = []
+        self._tokens = 0
+        self._has_table = False
+        self.active_heading: str | None = None
+
+    def emit(self, content: str, *, has_table: bool, oversized: bool = False) -> None:
+        cleaned = content.strip()
+        if not cleaned:
+            return
+        self.chunks.append(
+            VerifiedChunk(
+                chunk_id=ChunkId(uuid4()),
+                staging_id=self._page.staging_id,
+                doc_id=self._page.doc_id,
+                page_number=self._page.page_number,
+                chunk_index=len(self.chunks),
+                domain=self._page.domain,
+                has_table=has_table,
+                content=cleaned,
+                oversized_table=oversized,
+            )
+        )
+
+    def flush(self) -> None:
+        if self._parts:
+            self.emit("\n\n".join(self._parts), has_table=self._has_table)
+            self._parts.clear()
+            self._tokens = 0
+            self._has_table = False
+
+    def _append_unit(self, text: str, *, is_table: bool) -> None:
+        unit_tokens = _estimate_tokens(text)
+        if self._parts and self._tokens + unit_tokens > self._max_tokens:
+            self.flush()
+        if not self._parts and self.active_heading:
+            self._parts.append(self.active_heading)
+            self._tokens = _estimate_tokens(self.active_heading)
+        self._parts.append(text)
+        self._tokens += unit_tokens
+        self._has_table = self._has_table or is_table
+
+    def add_table(self, table_md: str) -> None:
+        if _estimate_tokens(table_md) > self._max_tokens:
+            self.flush()
+            prefix = f"{self.active_heading}\n\n" if self.active_heading else ""
+            self.emit(f"{prefix}{table_md}", has_table=True, oversized=True)
+            return
+        self._append_unit(table_md, is_table=True)
+
+    def add_prose(self, text: str, *, overlap_tokens: int) -> None:
+        for piece in _split_prose_text(text, self._max_tokens, overlap_tokens):
+            self._append_unit(piece, is_table=False)
+
+
+def chunk_preserving_tables(
+    page: CleanedPage,
+    *,
+    max_tokens: int = 512,
+    prose_overlap_tokens: int = 64,
+) -> list[VerifiedChunk]:
+    """Pack Markdown blocks into VerifiedChunks while keeping every TableBlock intact."""
+    acc = _ChunkAccumulator(page, max_tokens=max_tokens)
+    for block in parse_markdown_blocks(page.markdown):
+        if isinstance(block, HeadingBlock):
+            acc.active_heading = block.raw_markdown
+        elif isinstance(block, TableBlock):
+            acc.add_table(block.raw_markdown)
+        else:
+            acc.add_prose(block.raw_markdown, overlap_tokens=prose_overlap_tokens)
+
+    acc.flush()
+    if not acc.chunks and acc.active_heading:
+        acc.emit(acc.active_heading, has_table=False)
+    return acc.chunks
+
+
+def chunk_naive_fixed(
+    page: CleanedPage,
+    *,
+    max_tokens: int = 512,
+    overlap_tokens: int = 64,
+) -> list[VerifiedChunk]:
+    """Fixed token-window baseline for V1_NAIVE ablation (ignores table boundaries)."""
+    pieces = _split_prose_text(page.markdown, max_tokens, overlap_tokens)
+    return [
+        VerifiedChunk(
+            chunk_id=ChunkId(uuid4()),
+            staging_id=page.staging_id,
+            doc_id=page.doc_id,
+            page_number=page.page_number,
+            chunk_index=idx,
+            domain=page.domain,
+            has_table=("|" in piece and "---" in piece),
+            content=piece.strip(),
+        )
+        for idx, piece in enumerate(pieces)
+        if piece.strip()
+    ]
+
+
+def _make_quarantined(
+    *,
+    staging_id: StagingId,
+    source: PdfSource,
+    page_number: int,
+    file_sha256: Sha256Hex,
+    content_sha256: Sha256Hex,
+    reason: QuarantineReason,
+    detail: str,
+) -> QuarantinedPage:
+    return QuarantinedPage(
+        staging_id=staging_id,
+        doc_id=source.doc_id,
+        domain=source.domain,
+        page_number=page_number,
+        file_sha256=file_sha256,
+        content_sha256=content_sha256,
+        reason=reason,
+        detail=detail,
+    )
+
+
+def inspect_page(
+    raw: ExtractedRawPage,
+    *,
+    source: PdfSource,
+    file_sha256: Sha256Hex,
+    profile: ProfileConfig,
+    exact_seen: set[Sha256Hex],
+    lsh_index: MinHashLSH | None = None,
+) -> PageOutcome:
+    """Deterministic page quality and deduplication gate.
+
+    Returns CleanedPage | QuarantinedPage. Quarantined pages carry no markdown
+    and cannot be passed into chunking.
+    """
+    staging_id = StagingId(uuid4())
+    normalized = raw.markdown.strip()
+    content_sha = compute_sha256(normalized.encode("utf-8"))
+
+    if not normalized:
+        return _make_quarantined(
+            staging_id=staging_id,
+            source=source,
+            page_number=raw.page_number,
+            file_sha256=file_sha256,
+            content_sha256=content_sha,
+            reason=QuarantineReason.EMPTY_PAGE,
+            detail="Extracted page contains no text",
+        )
+
+    blocks = parse_markdown_blocks(normalized)
+    has_table = any(isinstance(b, TableBlock) for b in blocks)
+
+    if profile.enable_quarantine:
+        if len(normalized) < MIN_TEXT_CHARS and not has_table:
+            return _make_quarantined(
+                staging_id=staging_id,
+                source=source,
+                page_number=raw.page_number,
+                file_sha256=file_sha256,
+                content_sha256=content_sha,
+                reason=QuarantineReason.INSUFFICIENT_TEXT,
+                detail=f"Only {len(normalized)} chars extracted (< {MIN_TEXT_CHARS})",
+            )
+        garbled = _garbled_char_ratio(normalized)
+        if garbled > MAX_GARBLED_RATIO:
+            return _make_quarantined(
+                staging_id=staging_id,
+                source=source,
+                page_number=raw.page_number,
+                file_sha256=file_sha256,
+                content_sha256=content_sha,
+                reason=QuarantineReason.CORRUPTED_ENCODING,
+                detail=f"Garbled character ratio {garbled:.2%} exceeds {MAX_GARBLED_RATIO:.0%}",
+            )
+        if _has_malformed_table(normalized):
+            return _make_quarantined(
+                staging_id=staging_id,
+                source=source,
+                page_number=raw.page_number,
+                file_sha256=file_sha256,
+                content_sha256=content_sha,
+                reason=QuarantineReason.MALFORMED_STRUCTURE,
+                detail="Malformed Markdown table separator without valid pipe header",
+            )
+
+    mh = build_minhash(normalized)
+    mh_bytes = serialize_minhash(mh)
+
+    if profile.enable_dedup:
+        if content_sha in exact_seen:
+            return _make_quarantined(
+                staging_id=staging_id,
+                source=source,
+                page_number=raw.page_number,
+                file_sha256=file_sha256,
+                content_sha256=content_sha,
+                reason=QuarantineReason.EXACT_DUPLICATE,
+                detail=f"Exact content SHA-256 duplicate ({content_sha[:12]})",
+            )
+        if lsh_index is not None and lsh_index.query(mh):
+            return _make_quarantined(
+                staging_id=staging_id,
+                source=source,
+                page_number=raw.page_number,
+                file_sha256=file_sha256,
+                content_sha256=content_sha,
+                reason=QuarantineReason.NEAR_DUPLICATE,
+                detail="Near-duplicate page matched MinHash LSH (>= 0.85 Jaccard)",
+            )
+
+    return CleanedPage(
+        staging_id=staging_id,
+        doc_id=source.doc_id,
+        domain=source.domain,
+        page_number=raw.page_number,
+        file_sha256=file_sha256,
+        content_sha256=content_sha,
+        markdown=normalized,
+        minhash_signature=mh_bytes,
+    )
+
+
+def evaluate_refusal_gate(
+    query: str,
+    chunks: Sequence[ScoredChunk],
+    thresholds: RelevanceThresholds,
+    *,
+    enforce_gate: bool = True,
+) -> RetrievalDecision:
+    """Deterministic refusal gate separating ranking (RRF) from calibrated relevance."""
+    if not chunks:
+        return RefusedRetrieval(
+            query=query,
+            reason=RefusalReason.NO_CANDIDATE_CHUNKS,
+            max_dense_similarity=0.0,
+            max_bm25_score=0.0,
+            top_rrf_score=0.0,
+            thresholds=thresholds,
+        )
+
+    max_dense = max(c.dense_similarity for c in chunks)
+    max_bm25 = max(c.bm25_score for c in chunks)
+    top_rrf = max(c.rrf_score for c in chunks)
+
+    if not enforce_gate:
+        return GroundedEvidence(
+            query=query,
+            chunks=tuple(chunks),
+            max_dense_similarity=max_dense,
+            max_bm25_score=max_bm25,
+            top_rrf_score=top_rrf,
+            thresholds=thresholds,
+            gate_bypassed=True,
+        )
+
+    if thresholds.passes(max_dense, max_bm25):
+        return GroundedEvidence(
+            query=query,
+            chunks=tuple(chunks),
+            max_dense_similarity=max_dense,
+            max_bm25_score=max_bm25,
+            top_rrf_score=top_rrf,
+            thresholds=thresholds,
+        )
+
+    return RefusedRetrieval(
+        query=query,
+        reason=RefusalReason.BELOW_RELEVANCE_THRESHOLD,
+        max_dense_similarity=max_dense,
+        max_bm25_score=max_bm25,
+        top_rrf_score=top_rrf,
+        thresholds=thresholds,
+        candidates_inspected=tuple(chunks),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Private PDF extractor boundary (Docling primary, PyMuPDF + pdfplumber fallback)
+# ---------------------------------------------------------------------------
+
+
+def _table_rows_to_markdown(rows: list[list[str | None]]) -> str:
+    cleaned = [[(cell or "").replace("\n", " ").strip() for cell in row] for row in rows if row]
+    if not cleaned:
+        return ""
+    width = max(len(r) for r in cleaned)
+    padded = [r + [""] * (width - len(r)) for r in cleaned]
+    header = "| " + " | ".join(padded[0]) + " |"
+    sep = "| " + " | ".join("---" for _ in range(width)) + " |"
+    body = ["| " + " | ".join(row) + " |" for row in padded[1:]]
+    return "\n".join([header, sep, *body])
+
+
+class _DoclingWithFallbackExtractor:
+    """Layout-aware PDF extractor: tries Docling if installed, falls back to PyMuPDF+pdfplumber."""
+
+    async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+        try:
+            return self._extract_with_docling(source)
+        except Exception:
+            return self._extract_with_pymupdf_pdfplumber(source)
+
+    def _extract_with_docling(self, source: PdfSource) -> list[ExtractedRawPage]:
+        from docling.datamodel.base_models import DocumentStream  # type: ignore[import-not-found]
+        from docling.document_converter import DocumentConverter  # type: ignore[import-not-found]
+
+        stream = DocumentStream(name=source.source_name or f"{source.doc_id}.pdf", stream=io.BytesIO(source.raw_bytes))
+        result = DocumentConverter().convert(stream)
+        doc = result.document
+        pages: list[ExtractedRawPage] = []
+        for page_no in sorted(doc.pages.keys()):
+            md = doc.export_to_markdown(page_no=page_no)
+            pages.append(ExtractedRawPage(page_number=int(page_no), markdown=md, parser_used="docling"))
+        if not pages:
+            raise ValueError("Docling returned zero pages")
+        return pages
+
+    def _extract_with_pymupdf_pdfplumber(self, source: PdfSource) -> list[ExtractedRawPage]:
+        import fitz  # pymupdf
+        import pdfplumber
+
+        pages: list[ExtractedRawPage] = []
+        with fitz.open(stream=source.raw_bytes, filetype="pdf") as fitz_doc, pdfplumber.open(
+            io.BytesIO(source.raw_bytes)
+        ) as plumber_doc:
+            for idx in range(len(fitz_doc)):
+                text = str(fitz_doc[idx].get_text("text") or "").strip()
+                tables_md: list[str] = []
+                if idx < len(plumber_doc.pages):
+                    for raw_table in plumber_doc.pages[idx].extract_tables() or []:
+                        md_table = _table_rows_to_markdown(raw_table)
+                        if md_table:
+                            tables_md.append(md_table)
+                combined = "\n\n".join(part for part in [text, *tables_md] if part)
+                pages.append(
+                    ExtractedRawPage(
+                        page_number=idx + 1,
+                        markdown=combined,
+                        parser_used="pymupdf_pdfplumber",
+                    )
+                )
+        return pages
+
+
+# ---------------------------------------------------------------------------
+# Deep Corpus domain owner (PostgreSQL + pgvector + tsvector)
+# ---------------------------------------------------------------------------
+
+
+def _format_vector_literal(vec: Sequence[float]) -> str:
+    return "[" + ",".join(f"{v:.8f}" for v in vec) + "]"
+
+
+_DEFAULT_THRESHOLDS = RelevanceThresholds()
+_DEFAULT_FILTER = SearchFilter()
+
+
+class Corpus:
+    """Single owner of doc_staging, document_chunks, ingestion invariants, and hybrid retrieval."""
+
+    def __init__(
+        self,
+        pool: Any,
+        provider: ModelProvider,
+        *,
+        thresholds: RelevanceThresholds = _DEFAULT_THRESHOLDS,
+        profile: ProfileConfig = PROFILES[ProfileName.V3_HARDENED],
+        extractor: PdfExtractor | None = None,
+    ) -> None:
+        if provider.dimensions != VECTOR_DIMENSIONS:
+            raise ValueError(
+                f"Provider embedding dimensions ({provider.dimensions}) != "
+                f"schema vector width ({VECTOR_DIMENSIONS})"
+            )
+        self._pool = pool
+        self._provider = provider
+        self._thresholds = thresholds
+        self._profile = profile
+        self._extractor: PdfExtractor = extractor or _DoclingWithFallbackExtractor()
+        self._exact_seen: set[Sha256Hex] = set()
+        self._lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
+
+    @property
+    def profile(self) -> ProfileConfig:
+        return self._profile
+
+    async def _hydrate_dedup_state(self, cur: Any) -> None:
+        if not self._profile.enable_dedup:
+            return
+        await cur.execute(
+            """
+            SELECT staging_id, content_sha256, minhash_signature
+            FROM doc_staging
+            WHERE profile = %s AND status = 'INDEXED'
+            """,
+            (self._profile.name.value,),
+        )
+        rows = await cur.fetchall()
+        self._exact_seen.clear()
+        self._lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
+        for staging_id, content_sha, mh_blob in rows:
+            self._exact_seen.add(Sha256Hex(content_sha))
+            if mh_blob:
+                self._lsh.insert(str(staging_id), deserialize_minhash(bytes(mh_blob)))
+
+    async def ensure_ready(self) -> None:
+        """Apply DDL idempotently and hydrate exact-SHA + MinHash LSH state from doc_staging."""
+        ddl = _SCHEMA_PATH.read_text(encoding="utf-8")
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(ddl)
+            await conn.commit()
+            await self._hydrate_dedup_state(cur)
+
+    async def ingest(
+        self,
+        sources: Sequence[PdfSource],
+        *,
+        force_reingest: bool = False,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> IngestReport:
+        """Parse, validate, quarantine, deduplicate, table-chunk, embed, and index PDFs."""
+        statuses: list[DocumentIngestStatus] = []
+        for source in sources:
+            if on_progress:
+                on_progress(f"Ingesting {source.doc_id} ({self._profile.name.value})")
+            status = await self._ingest_single(source, force_reingest=force_reingest)
+            statuses.append(status)
+        return IngestReport(profile=self._profile.name, documents=tuple(statuses))
+
+    async def _ingest_single(
+        self,
+        source: PdfSource,
+        *,
+        force_reingest: bool,
+    ) -> DocumentIngestStatus:
+        file_sha = compute_sha256(source.raw_bytes)
+        terminal_pages = await self._prepare_document_staging(
+            source, file_sha=file_sha, force_reingest=force_reingest
+        )
+        if 0 in terminal_pages and not force_reingest:
+            return DocumentIngestStatus(
+                doc_id=source.doc_id,
+                file_sha256=file_sha,
+                skipped_idempotent=True,
+                indexed_pages=0,
+                quarantined_pages=0,
+                chunks_written=0,
+                quarantine_breakdown={},
+            )
+
+        try:
+            raw_pages = await self._extractor.extract_pages(source)
+        except Exception as exc:
+            q_page = _make_quarantined(
+                staging_id=StagingId(uuid4()),
+                source=source,
+                page_number=0,
+                file_sha256=file_sha,
+                content_sha256=file_sha,
+                reason=QuarantineReason.UNPARSEABLE_CONTAINER,
+                detail=f"PDF container parse failed: {exc}",
+            )
+            await self._persist_quarantine(q_page)
+            return DocumentIngestStatus(
+                doc_id=source.doc_id,
+                file_sha256=file_sha,
+                skipped_idempotent=False,
+                indexed_pages=0,
+                quarantined_pages=1,
+                chunks_written=0,
+                quarantine_breakdown={QuarantineReason.UNPARSEABLE_CONTAINER: 1},
+            )
+
+        if terminal_pages and len(terminal_pages) >= len(raw_pages) and not force_reingest:
+            return DocumentIngestStatus(
+                doc_id=source.doc_id,
+                file_sha256=file_sha,
+                skipped_idempotent=True,
+                indexed_pages=0,
+                quarantined_pages=0,
+                chunks_written=0,
+                quarantine_breakdown={},
+            )
+
+        indexed = 0
+        chunks_written = 0
+        q_counts: Counter[QuarantineReason] = Counter()
+
+        for raw in raw_pages:
+            if raw.page_number in terminal_pages:
+                continue
+            outcome = inspect_page(
+                raw,
+                source=source,
+                file_sha256=file_sha,
+                profile=self._profile,
+                exact_seen=self._exact_seen,
+                lsh_index=self._lsh if self._profile.enable_dedup else None,
+            )
+            if isinstance(outcome, QuarantinedPage):
+                await self._persist_quarantine(outcome)
+                q_counts[outcome.reason] += 1
+                continue
+
+            chunks = self._chunk_page(outcome)
+            if not chunks:
+                continue
+            vectors = await self._provider.embed([c.content for c in chunks], purpose="document")
+            await self._persist_indexed_page(outcome, chunks, vectors)
+            self._register_dedup(outcome)
+            indexed += 1
+            chunks_written += len(chunks)
+
+        return DocumentIngestStatus(
+            doc_id=source.doc_id,
+            file_sha256=file_sha,
+            skipped_idempotent=False,
+            indexed_pages=indexed,
+            quarantined_pages=sum(q_counts.values()),
+            chunks_written=chunks_written,
+            quarantine_breakdown=dict(q_counts),
+        )
+
+    def _chunk_page(self, page: CleanedPage) -> list[VerifiedChunk]:
+        if self._profile.preserve_tables:
+            return chunk_preserving_tables(
+                page,
+                max_tokens=self._profile.max_chunk_tokens,
+                prose_overlap_tokens=self._profile.prose_overlap_tokens,
+            )
+        return chunk_naive_fixed(
+            page,
+            max_tokens=self._profile.max_chunk_tokens,
+            overlap_tokens=self._profile.prose_overlap_tokens,
+        )
+
+    def _register_dedup(self, page: CleanedPage) -> None:
+        if not self._profile.enable_dedup:
+            return
+        self._exact_seen.add(page.content_sha256)
+        if page.minhash_signature:
+            self._lsh.insert(str(page.staging_id), deserialize_minhash(page.minhash_signature))
+
+    async def _prepare_document_staging(
+        self,
+        source: PdfSource,
+        *,
+        file_sha: Sha256Hex,
+        force_reingest: bool,
+    ) -> set[int]:
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT page_number, file_sha256, status
+                FROM doc_staging
+                WHERE profile = %s AND doc_id = %s
+                """,
+                (self._profile.name.value, str(source.doc_id)),
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                return set()
+
+            existing_shas = {row[1] for row in rows}
+            if force_reingest or existing_shas != {str(file_sha)}:
+                await cur.execute(
+                    "DELETE FROM doc_staging WHERE profile = %s AND doc_id = %s",
+                    (self._profile.name.value, str(source.doc_id)),
+                )
+                await conn.commit()
+                await self._hydrate_dedup_state(cur)
+                return set()
+
+            return {int(row[0]) for row in rows if row[2] in ("INDEXED", "QUARANTINED")}
+
+    async def _persist_quarantine(self, page: QuarantinedPage) -> None:
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO doc_staging (
+                    staging_id, doc_id, page_number, domain, profile,
+                    file_sha256, content_sha256, status,
+                    quarantine_reason, quarantine_detail, cleaned_markdown, minhash_signature
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'QUARANTINED', %s, %s, NULL, NULL)
+                ON CONFLICT (profile, doc_id, page_number) DO UPDATE SET
+                    file_sha256 = EXCLUDED.file_sha256,
+                    content_sha256 = EXCLUDED.content_sha256,
+                    status = 'QUARANTINED',
+                    quarantine_reason = EXCLUDED.quarantine_reason,
+                    quarantine_detail = EXCLUDED.quarantine_detail,
+                    cleaned_markdown = NULL,
+                    minhash_signature = NULL,
+                    updated_at = now()
+                """,
+                (
+                    page.staging_id,
+                    str(page.doc_id),
+                    page.page_number,
+                    str(page.domain),
+                    self._profile.name.value,
+                    str(page.file_sha256),
+                    str(page.content_sha256),
+                    page.reason.value,
+                    page.detail,
+                ),
+            )
+            await conn.commit()
+
+    async def _persist_indexed_page(
+        self,
+        page: CleanedPage,
+        chunks: Sequence[VerifiedChunk],
+        vectors: Sequence[Sequence[float]],
+    ) -> None:
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO doc_staging (
+                    staging_id, doc_id, page_number, domain, profile,
+                    file_sha256, content_sha256, status,
+                    quarantine_reason, quarantine_detail, cleaned_markdown, minhash_signature
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'INDEXED', NULL, NULL, %s, %s)
+                ON CONFLICT (profile, doc_id, page_number) DO UPDATE SET
+                    file_sha256 = EXCLUDED.file_sha256,
+                    content_sha256 = EXCLUDED.content_sha256,
+                    status = 'INDEXED',
+                    quarantine_reason = NULL,
+                    quarantine_detail = NULL,
+                    cleaned_markdown = EXCLUDED.cleaned_markdown,
+                    minhash_signature = EXCLUDED.minhash_signature,
+                    updated_at = now()
+                RETURNING staging_id
+                """,
+                (
+                    page.staging_id,
+                    str(page.doc_id),
+                    page.page_number,
+                    str(page.domain),
+                    self._profile.name.value,
+                    str(page.file_sha256),
+                    str(page.content_sha256),
+                    page.markdown,
+                    page.minhash_signature,
+                ),
+            )
+            row = await cur.fetchone()
+            persisted_staging_id = row[0]
+
+            await cur.execute(
+                "DELETE FROM document_chunks WHERE staging_id = %s",
+                (persisted_staging_id,),
+            )
+            for chunk, vec in zip(chunks, vectors, strict=True):
+                await cur.execute(
+                    """
+                    INSERT INTO document_chunks (
+                        chunk_id, staging_id, doc_id, page_number, chunk_index,
+                        domain, profile, has_table, content, embedding
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
+                    """,
+                    (
+                        chunk.chunk_id,
+                        persisted_staging_id,
+                        str(chunk.doc_id),
+                        chunk.page_number,
+                        chunk.chunk_index,
+                        str(chunk.domain),
+                        self._profile.name.value,
+                        chunk.has_table,
+                        chunk.content,
+                        _format_vector_literal(vec),
+                    ),
+                )
+            await conn.commit()
+
+    async def retrieve(
+        self,
+        query: str,
+        *,
+        filters: SearchFilter = _DEFAULT_FILTER,
+        top_k: int | None = None,
+    ) -> RetrievalDecision:
+        """Run hybrid (or dense-only for V1) retrieval and enforce the deterministic refusal gate."""
+        limit = top_k or self._profile.top_k
+        candidate_k = max(limit * 4, 24)
+        embeddings = await self._provider.embed([query], purpose="query")
+        vec_literal = _format_vector_literal(embeddings[0])
+
+        domain_val = str(filters.domain) if filters.domain is not None else None
+        doc_val = str(filters.doc_id) if filters.doc_id is not None else None
+
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            if self._profile.use_hybrid_rrf:
+                await cur.execute(
+                    _HYBRID_SQL,
+                    (
+                        self._profile.name.value,
+                        domain_val,
+                        domain_val,
+                        doc_val,
+                        doc_val,
+                        filters.has_table,
+                        filters.has_table,
+                        vec_literal,
+                        vec_literal,
+                        candidate_k,
+                        query,
+                        query,
+                        query,
+                        candidate_k,
+                        self._profile.rrf_k,
+                        self._profile.rrf_k,
+                        vec_literal,
+                        limit,
+                    ),
+                )
+            else:
+                await cur.execute(
+                    _DENSE_ONLY_SQL,
+                    (
+                        vec_literal,
+                        vec_literal,
+                        vec_literal,
+                        self._profile.name.value,
+                        domain_val,
+                        domain_val,
+                        doc_val,
+                        doc_val,
+                        filters.has_table,
+                        filters.has_table,
+                        vec_literal,
+                        limit,
+                    ),
+                )
+            rows = await cur.fetchall()
+
+        chunks = [
+            ScoredChunk(
+                chunk_id=ChunkId(row[0]),
+                doc_id=DocId(row[1]),
+                page_number=int(row[2]),
+                domain=DomainId(row[3]),
+                has_table=bool(row[4]),
+                content=str(row[5]),
+                dense_similarity=float(row[6]),
+                bm25_score=float(row[7]),
+                dense_rank=int(row[8]) if row[8] is not None else None,
+                lexical_rank=int(row[9]) if row[9] is not None else None,
+                rrf_score=float(row[10]),
+            )
+            for row in rows
+        ]
+        return evaluate_refusal_gate(
+            query,
+            chunks,
+            self._thresholds,
+            enforce_gate=self._profile.enforce_refusal_gate,
+        )
+
+    async def quarantine_report(
+        self,
+        *,
+        domain: DomainId | None = None,
+        limit: int = 50,
+    ) -> CorpusStatusSummary:
+        """Inspect current indexed vs quarantined counts and recent quarantine reasons."""
+        domain_val = str(domain) if domain is not None else None
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status = 'INDEXED'),
+                    COUNT(*) FILTER (WHERE status = 'QUARANTINED')
+                FROM doc_staging
+                WHERE profile = %s AND (%s::text IS NULL OR domain = %s)
+                """,
+                (self._profile.name.value, domain_val, domain_val),
+            )
+            indexed_pages, quarantined_pages = await cur.fetchone()
+
+            await cur.execute(
+                """
+                SELECT COUNT(*), COUNT(*) FILTER (WHERE has_table)
+                FROM document_chunks
+                WHERE profile = %s AND (%s::text IS NULL OR domain = %s)
+                """,
+                (self._profile.name.value, domain_val, domain_val),
+            )
+            total_chunks, table_chunks = await cur.fetchone()
+
+            await cur.execute(
+                """
+                SELECT staging_id, doc_id, page_number, domain, quarantine_reason, quarantine_detail, created_at
+                FROM doc_staging
+                WHERE profile = %s AND status = 'QUARANTINED'
+                  AND (%s::text IS NULL OR domain = %s)
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (self._profile.name.value, domain_val, domain_val, limit),
+            )
+            records = tuple(
+                QuarantineRecord(
+                    staging_id=StagingId(r[0]),
+                    doc_id=DocId(r[1]),
+                    page_number=int(r[2]),
+                    domain=DomainId(r[3]),
+                    reason=QuarantineReason(r[4]),
+                    detail=str(r[5] or ""),
+                    created_at=r[6],
+                )
+                for r in await cur.fetchall()
+            )
+
+        return CorpusStatusSummary(
+            profile=self._profile.name,
+            indexed_pages=int(indexed_pages or 0),
+            quarantined_pages=int(quarantined_pages or 0),
+            total_chunks=int(total_chunks or 0),
+            table_chunks=int(table_chunks or 0),
+            recent_quarantines=records,
+        )

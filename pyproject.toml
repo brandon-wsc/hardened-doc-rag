@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hardened-doc-rag"
+version = "0.1.0"
+description = "Fault-tolerant PDF RAG system evaluated against Salesforce/UniDoc-Bench."
+readme = "AGENTS.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "datasketch>=1.6.5",
+    "fastapi>=0.115.0",
+    "openai>=1.60.0",
+    "pdfplumber>=0.11.4",
+    "pgvector>=0.3.6",
+    "psycopg[binary,pool]>=3.2.3",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "pymupdf>=1.25.0",
+    "typer>=0.15.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[project.optional-dependencies]
+docling = [
+    "docling>=2.0.0",
+]
+ui = [
+    "chainlit>=2.0.0",
+]
+eval = [
+    "datasets>=3.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.25.0",
+    "pytest>=8.3.4",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+]
+
+[project.scripts]
+hardened-rag = "hardened_doc_rag.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hardened_doc_rag"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C901"]
+ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["src", "tests"]
