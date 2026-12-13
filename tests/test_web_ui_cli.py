@@ -1,0 +1,529 @@
+"""Unit tests for FastAPI web layer, Magic Link auth middleware, SSE streaming, Chainlit helpers, and CLI."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime
+from typing import Any, cast
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+from typer.testing import CliRunner
+
+from hardened_doc_rag.access import COOKIE_NAME, AccessGate, AccessPolicy
+from hardened_doc_rag.chainlit_ui import (
+    SHOWCASE_STARTERS,
+    _handle_query_event,
+    format_citation_cards,
+    format_retrieval_step,
+    resolve_header_session,
+)
+from hardened_doc_rag.cli import app as cli_app
+from hardened_doc_rag.cli import load_pdf_sources
+from hardened_doc_rag.corpus import Corpus
+from hardened_doc_rag.query_engine import QueryEngine
+from hardened_doc_rag.types import (
+    PROFILES,
+    VECTOR_DIMENSIONS,
+    AnswerDeltaEvent,
+    AnsweredOutcome,
+    ChatMessage,
+    ChunkId,
+    Citation,
+    CitedAnswer,
+    DocId,
+    DomainId,
+    EmbedPurpose,
+    FailedOutcome,
+    GroundedEvidence,
+    ModelCompletionDone,
+    ModelStreamChunk,
+    ModelTextDelta,
+    ProfileName,
+    RefusalReason,
+    RefusedOutcome,
+    RefusedRetrieval,
+    RelevanceThresholds,
+    RetrievalCompletedEvent,
+    RetrievalDecision,
+    RetrievalTrace,
+    RetryResetEvent,
+    ScoredChunk,
+    SearchFilter,
+    Vector,
+)
+from hardened_doc_rag.web import (
+    _sanitize_redirect_path,
+    create_app,
+    get_active_runtime,
+    serialize_query_event,
+    set_active_runtime,
+)
+
+TEST_MAGIC_TOKEN = "demo-magic-token-123456"
+TEST_HMAC_SECRET = "b" * 32
+
+
+class _FakeCorpus:
+    def __init__(self, decision: RetrievalDecision) -> None:
+        self.profile = PROFILES[ProfileName.V3_HARDENED]
+        self._decision = decision
+
+    async def retrieve(
+        self,
+        query: str,
+        *,
+        filters: SearchFilter,
+        top_k: int = 5,
+    ) -> RetrievalDecision:
+        _ = (query, filters, top_k)
+        return self._decision
+
+
+class _ScriptedProvider:
+    def __init__(self, payloads: list[str]) -> None:
+        self._payloads = list(payloads)
+        self.calls = 0
+
+    @property
+    def dimensions(self) -> int:
+        return VECTOR_DIMENSIONS
+
+    async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+        _ = (texts, purpose)
+        return []
+
+    async def stream_structured(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_schema: dict[str, Any],
+    ) -> AsyncIterator[ModelStreamChunk]:
+        _ = (messages, json_schema)
+        raw = self._payloads[self.calls]
+        self.calls += 1
+        mid = max(1, len(raw) // 2)
+        yield ModelTextDelta(delta=raw[:mid])
+        yield ModelTextDelta(delta=raw[mid:])
+        yield ModelCompletionDone(raw_json=raw, input_tokens=40, output_tokens=20)
+
+
+def _sample_chunk() -> ScoredChunk:
+    return ScoredChunk(
+        chunk_id=ChunkId(uuid4()),
+        doc_id=DocId("q4_10k"),
+        page_number=2,
+        domain=DomainId("finance"),
+        has_table=True,
+        content="| Segment | Margin |\n| --- | --- |\n| Cloud | 31.4% |",
+        dense_similarity=0.82,
+        bm25_score=0.45,
+        rrf_score=0.032,
+    )
+
+
+def _make_test_gate(*, per_session_limit: int = 15, daily_budget: int = 150) -> AccessGate:
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    return AccessGate(
+        AccessPolicy(
+            magic_token=TEST_MAGIC_TOKEN,
+            hmac_secret=TEST_HMAC_SECRET,
+            per_session_limit=per_session_limit,
+            daily_global_budget=daily_budget,
+        ),
+        clock=lambda: fixed_now,
+    )
+
+
+def _parse_sse(body: str) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
+    for block in body.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = ""
+        data_line = ""
+        for line in block.splitlines():
+            if line.startswith("event: "):
+                event_name = line[len("event: ") :]
+            elif line.startswith("data: "):
+                data_line = line[len("data: ") :]
+        events.append((event_name, json.loads(data_line)))
+    return events
+
+
+class TestMagicLinkAndWebApi:
+    def test_healthz_is_public_and_spoofed_header_is_rejected(self) -> None:
+        chunk = _sample_chunk()
+        evidence = GroundedEvidence(
+            query="Cloud margin?",
+            chunks=(chunk,),
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        engine = QueryEngine(cast(Corpus, _FakeCorpus(evidence)), _ScriptedProvider([]))
+        app = create_app(engine=engine, gate=_make_test_gate())
+
+        with TestClient(app) as client:
+            assert client.get("/healthz").status_code == 200
+
+            # Unauthenticated request rejected even with spoofed X-Authenticated-User header
+            resp = client.get("/api/me", headers={"X-Authenticated-User": "spoofed_admin"})
+            assert resp.status_code == 401
+            assert resp.json()["detail"] == "missing_session_cookie"
+
+            # Invalid magic token rejected
+            bad_tok = client.get("/api/me?token=wrong-token-value", follow_redirects=False)
+            assert bad_tok.status_code == 401
+            assert bad_tok.json()["detail"] == "invalid_magic_token"
+
+    def test_magic_link_exchange_redirects_cleanly_and_sets_httponly_cookie(self) -> None:
+        chunk = _sample_chunk()
+        evidence = GroundedEvidence(
+            query="Cloud margin?",
+            chunks=(chunk,),
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        engine = QueryEngine(cast(Corpus, _FakeCorpus(evidence)), _ScriptedProvider([]))
+        app = create_app(engine=engine, gate=_make_test_gate())
+
+        with TestClient(app) as client:
+            resp = client.get(
+                f"/api/me?token={TEST_MAGIC_TOKEN}&foo=bar",
+                follow_redirects=False,
+            )
+            assert resp.status_code == 303
+            assert resp.headers["location"] == "/api/me?foo=bar"
+            set_cookie = resp.headers["set-cookie"]
+            assert COOKIE_NAME in set_cookie
+            assert "HttpOnly" in set_cookie
+
+            # Spoofed header must be stripped and replaced with verified session_id
+            me_resp = client.get("/api/me", headers={"X-Authenticated-User": "spoofed_admin"})
+            assert me_resp.status_code == 200
+            session_id = me_resp.json()["session_id"]
+            assert session_id.startswith("demo_")
+            assert session_id != "spoofed_admin"
+
+    def test_query_sse_streams_answer_and_retry_reset(self) -> None:
+        chunk = _sample_chunk()
+        evidence = GroundedEvidence(
+            query="Cloud margin?",
+            chunks=(chunk,),
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        bad_payload = json.dumps(
+            {
+                "answer": "Cloud margin was 31.4%.",
+                "citations": [{"doc_id": "q4_10k", "page_number": 99, "quote": "31.4%"}],
+                "confidence_note": None,
+            }
+        )
+        good_payload = json.dumps(
+            {
+                "answer": "Cloud margin was 31.4%.",
+                "citations": [{"doc_id": "q4_10k", "page_number": 2, "quote": "Cloud | 31.4%"}],
+                "confidence_note": None,
+            }
+        )
+        provider = _ScriptedProvider([bad_payload, good_payload])
+        engine = QueryEngine(cast(Corpus, _FakeCorpus(evidence)), provider)
+        app = create_app(engine=engine, gate=_make_test_gate())
+
+        with TestClient(app) as client:
+            client.get(f"/api/me?token={TEST_MAGIC_TOKEN}")
+            resp = client.post("/api/query", json={"query": "What was Cloud margin?"})
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith("text/event-stream")
+            assert resp.headers["x-ratelimit-session-remaining"] == "14"
+            assert resp.headers["x-ratelimit-daily-remaining"] == "149"
+
+            events = _parse_sse(resp.text)
+            names = [name for name, _ in events]
+            assert names[0] == "retrieval"
+            assert "retry_reset" in names
+            assert names[-1] == "answer"
+            answer_data = events[-1][1]
+            assert answer_data["attempts_used"] == 2
+            assert answer_data["citations"][0]["page_number"] == 2
+
+    def test_refused_query_streams_refused_event_and_enforces_rate_limit(self) -> None:
+        refused = RefusedRetrieval(
+            query="How do I bake bread?",
+            reason=RefusalReason.BELOW_RELEVANCE_THRESHOLD,
+            max_dense_similarity=0.11,
+            max_bm25_score=0.0,
+            top_rrf_score=0.0,
+            thresholds=RelevanceThresholds(),
+            candidates_inspected=(),
+        )
+        provider = _ScriptedProvider([])
+        engine = QueryEngine(cast(Corpus, _FakeCorpus(refused)), provider)
+        app = create_app(engine=engine, gate=_make_test_gate(per_session_limit=1, daily_budget=5))
+
+        with TestClient(app) as client:
+            client.get(f"/api/me?token={TEST_MAGIC_TOKEN}")
+            first = client.post("/api/query", json={"query": "How do I bake bread?"})
+            assert first.status_code == 200
+            assert first.headers["x-ratelimit-session-remaining"] == "0"
+            assert first.headers["x-ratelimit-daily-remaining"] == "4"
+            events = _parse_sse(first.text)
+            assert [name for name, _ in events] == ["retrieval", "refused"]
+            assert provider.calls == 0
+
+            # Second turn hits per-session limit (429) because refused turn counted
+            second = client.post("/api/query", json={"query": "Another question"})
+            assert second.status_code == 429
+            assert "retry-after" in second.headers
+
+    def test_websocket_without_cookie_is_rejected_with_1008(self) -> None:
+        refused = RefusedRetrieval(
+            query="q",
+            reason=RefusalReason.NO_CANDIDATE_CHUNKS,
+            max_dense_similarity=0.0,
+            max_bm25_score=0.0,
+            top_rrf_score=0.0,
+            thresholds=RelevanceThresholds(),
+            candidates_inspected=(),
+        )
+        engine = QueryEngine(cast(Corpus, _FakeCorpus(refused)), _ScriptedProvider([]))
+        app = create_app(engine=engine, gate=_make_test_gate())
+
+        with (
+            TestClient(app) as client,
+            pytest.raises(WebSocketDisconnect) as exc_info,
+            client.websocket_connect("/chat/ws"),
+        ):
+            pass
+        assert exc_info.value.code == 1008
+
+    def test_runtime_guard_raises_when_uninitialized(self) -> None:
+        set_active_runtime(None)
+        with pytest.raises(RuntimeError, match="not been initialized"):
+            get_active_runtime()
+
+    def test_open_redirect_duplicate_token_cookie_parser_and_whitespace_query(self) -> None:
+        assert _sanitize_redirect_path("//evil.com/steal") == "/"
+        assert _sanitize_redirect_path("/\\evil.com") == "/"
+        assert _sanitize_redirect_path("/api/me") == "/api/me"
+
+        chunk = _sample_chunk()
+        evidence = GroundedEvidence(
+            query="q",
+            chunks=(chunk,),
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        engine = QueryEngine(cast(Corpus, _FakeCorpus(evidence)), _ScriptedProvider([]))
+        app = create_app(engine=engine, gate=_make_test_gate(per_session_limit=2, daily_budget=5))
+
+        with TestClient(app) as client:
+            # Duplicate ?token= params must all be stripped from Location
+            dup = client.get(
+                f"/api/me?token={TEST_MAGIC_TOKEN}&token={TEST_MAGIC_TOKEN}&ok=1",
+                headers={"X-Forwarded-Proto": "https"},
+                follow_redirects=False,
+            )
+            assert dup.status_code == 303
+            assert dup.headers["location"] == "/api/me?ok=1"
+            assert "Secure" in dup.headers["set-cookie"]
+
+            # Non-strict sibling cookie must not break rag_demo_session parsing
+            cookie_val = client.cookies.get(COOKIE_NAME)
+            assert cookie_val is not None
+            sibling_resp = client.get(
+                "/api/me",
+                headers={"Cookie": f"foo=bar; bad[key]=1; {COOKIE_NAME}={cookie_val}"},
+            )
+            assert sibling_resp.status_code == 200
+
+            # Whitespace-only query returns 422 without burning quota
+            blank = client.post(
+                "/api/query",
+                json={"query": "   "},
+                headers={"Cookie": f"{COOKIE_NAME}={cookie_val}"},
+            )
+            assert blank.status_code == 422
+
+        # FailedOutcome SSE serialization
+        err_name, err_data = serialize_query_event(
+            FailedOutcome(
+                error_message="schema mismatch",
+                trace=RetrievalTrace(
+                    gate_passed=True,
+                    refusal_reason=None,
+                    max_dense_similarity=0.8,
+                    max_bm25_score=0.4,
+                    top_rrf_score=0.03,
+                    chunks=(),
+                ),
+                attempts_used=3,
+            )
+        )
+        assert err_name == "error"
+        assert err_data["attempts_used"] == 3
+
+
+class TestChainlitUiHelpers:
+    def test_starters_and_header_resolution(self) -> None:
+        assert len(SHOWCASE_STARTERS) == 3
+        assert resolve_header_session({"X-Authenticated-User": " demo_abc "}) == "demo_abc"
+        assert resolve_header_session({"x-authenticated-user": "   "}) is None
+        assert resolve_header_session({}) is None
+
+    def test_format_retrieval_step_and_citation_cards(self) -> None:
+        chunk = _sample_chunk()
+        pass_trace = RetrievalTrace(
+            gate_passed=True,
+            refusal_reason=None,
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            chunks=(chunk,),
+        )
+        rendered_pass = format_retrieval_step(pass_trace)
+        assert "`PASS`" in rendered_pass
+        assert "`q4_10k` p.2 `[table]`" in rendered_pass
+
+        refused_trace = RetrievalTrace(
+            gate_passed=False,
+            refusal_reason=RefusalReason.BELOW_RELEVANCE_THRESHOLD,
+            max_dense_similarity=0.12,
+            max_bm25_score=0.0,
+            top_rrf_score=0.0,
+            chunks=(),
+        )
+        rendered_refused = format_retrieval_step(refused_trace)
+        assert "REFUSED (below_relevance_threshold)" in rendered_refused
+
+        answer = CitedAnswer(
+            answer="Cloud operating margin was 31.4%.",
+            citations=[Citation(doc_id="q4_10k", page_number=2, quote="Line 1\nLine 2")],
+            confidence_note=None,
+        )
+        cards = format_citation_cards(answer)
+        assert len(cards) == 1
+        assert cards[0].name == "[1] q4_10k p.2"
+        assert "> Line 1\n> Line 2" in cards[0].content
+
+    async def test_handle_query_event_all_branches(self) -> None:
+        class _FakeStep:
+            def __init__(self, name: str, type: str) -> None:
+                self.name = name
+                self.type = type
+                self.output = ""
+
+            async def __aenter__(self) -> _FakeStep:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        class _FakeText:
+            def __init__(self, name: str, content: str, display: str) -> None:
+                self.name = name
+                self.content = content
+                self.display = display
+
+        class _FakeCl:
+            Step = _FakeStep
+            Text = _FakeText
+
+        class _FakeReply:
+            def __init__(self) -> None:
+                self.content = ""
+                self.elements: list[Any] = []
+                self.tokens: list[str] = []
+                self.updates = 0
+
+            async def stream_token(self, token: str) -> None:
+                self.tokens.append(token)
+                self.content += token
+
+            async def update(self) -> None:
+                self.updates += 1
+
+        trace = RetrievalTrace(
+            gate_passed=True,
+            refusal_reason=None,
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            chunks=(_sample_chunk(),),
+        )
+        reply = _FakeReply()
+        await _handle_query_event(_FakeCl, reply, RetrievalCompletedEvent(trace=trace))
+        await _handle_query_event(_FakeCl, reply, AnswerDeltaEvent(text_delta="Hello ", attempt=1))
+        await _handle_query_event(_FakeCl, reply, RetryResetEvent(next_attempt=2, validation_error="bad"))
+        assert reply.content == ""
+        answer = CitedAnswer(
+            answer="Final answer.",
+            citations=[Citation(doc_id="q4_10k", page_number=2, quote="31.4%")],
+            confidence_note=None,
+        )
+        await _handle_query_event(
+            _FakeCl,
+            reply,
+            AnsweredOutcome(answer=answer, trace=trace, attempts_used=2, total_latency_ms=12.0),
+        )
+        assert reply.content == "Final answer."
+        assert len(reply.elements) == 1
+        await _handle_query_event(
+            _FakeCl,
+            reply,
+            RefusedOutcome(
+                reason=RefusalReason.BELOW_RELEVANCE_THRESHOLD,
+                trace=trace,
+                refusal_message="Cannot answer.",
+            ),
+        )
+        assert reply.content == "Cannot answer."
+        await _handle_query_event(
+            _FakeCl,
+            reply,
+            FailedOutcome(error_message="boom", trace=trace, attempts_used=3),
+        )
+        assert "boom" in reply.content
+
+
+class TestCliHelpers:
+    def test_load_pdf_sources_file_dir_and_errors(self, tmp_path: pathlib.Path) -> None:
+        pdf_a = tmp_path / "a_report.pdf"
+        pdf_b = tmp_path / "b_report.pdf"
+        pdf_a.write_bytes(b"%PDF-1.4 a")
+        pdf_b.write_bytes(b"%PDF-1.4 b")
+        (tmp_path / "ignore.txt").write_text("not a pdf", encoding="utf-8")
+
+        single = load_pdf_sources(pdf_a, domain="finance")
+        assert len(single) == 1
+        assert single[0].doc_id == DocId("a_report")
+
+        batch = load_pdf_sources(tmp_path, domain="finance")
+        assert [str(s.doc_id) for s in batch] == ["a_report", "b_report"]
+
+        empty_dir = tmp_path / "empty"
+        empty_dir.mkdir()
+        with pytest.raises(ValueError, match="No PDF files"):
+            load_pdf_sources(empty_dir, domain="finance")
+
+        with pytest.raises(FileNotFoundError):
+            load_pdf_sources(tmp_path / "missing.pdf", domain="finance")
+
+    def test_cli_ingest_missing_path_exits_nonzero(self, tmp_path: pathlib.Path) -> None:
+        runner = CliRunner()
+        result = runner.invoke(cli_app, ["ingest", str(tmp_path / "nope.pdf")])
+        assert result.exit_code == 1
+        assert "Path does not exist" in result.output
