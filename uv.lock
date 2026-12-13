@@ -1128,6 +1128,7 @@ ui = [
 [package.dev-dependencies]
 dev = [
     { name = "basedpyright" },
+    { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
@@ -1156,6 +1157,7 @@ provides-extras = ["docling", "ui", "eval"]
 [package.metadata.requires-dev]
 dev = [
     { name = "basedpyright", specifier = ">=1.25.0" },
+    { name = "httpx", specifier = ">=0.28.0" },
     { name = "pytest", specifier = ">=8.3.4" },
     { name = "pytest-asyncio", specifier = ">=0.25.0" },
     { name = "pytest-cov", specifier = ">=6.0.0" },
