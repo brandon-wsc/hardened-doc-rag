@@ -37,6 +37,8 @@ class OpenAIModelProvider:
         embedding_api_key: str | None = None,
         embedding_base_url: str | None = None,
         embed_batch_size: int = 64,
+        timeout_seconds: float = 60.0,
+        max_tokens: int = 2048,
     ) -> None:
         if not api_key:
             raise ValueError("OPENAI_API_KEY must be set")
@@ -44,14 +46,23 @@ class OpenAIModelProvider:
         self._embedding_model = embedding_model
         self._dimensions = dimensions
         self._embed_batch_size = embed_batch_size
+        self._max_tokens = max_tokens
 
-        self._chat_client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self._chat_client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout_seconds,
+        )
         emb_key = embedding_api_key or api_key
         emb_url = embedding_base_url or base_url
         if emb_key == api_key and emb_url == base_url:
             self._embed_client = self._chat_client
         else:
-            self._embed_client = AsyncOpenAI(api_key=emb_key, base_url=emb_url)
+            self._embed_client = AsyncOpenAI(
+                api_key=emb_key,
+                base_url=emb_url,
+                timeout=timeout_seconds,
+            )
 
     @property
     def dimensions(self) -> int:
@@ -104,6 +115,7 @@ class OpenAIModelProvider:
             messages=wire_messages,  # type: ignore[arg-type]
             response_format=response_format,  # type: ignore[arg-type]
             temperature=0.0,
+            max_tokens=self._max_tokens,
             stream=True,
             stream_options={"include_usage": True},
         )

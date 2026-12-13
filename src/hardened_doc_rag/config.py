@@ -45,7 +45,7 @@ class AppSettings(BaseSettings):
     # Deterministic refusal gate thresholds
     min_dense_similarity: float = Field(default=0.35, ge=0.0, le=1.0)
     lexical_rescue_dense_floor: float = Field(default=0.22, ge=0.0, le=1.0)
-    lexical_rescue_min_bm25: float = Field(default=0.15, ge=0.0)
+    lexical_rescue_min_bm25: float = Field(default=0.28, ge=0.0)
 
     @property
     def resolved_embedding_api_key(self) -> str:

@@ -61,9 +61,11 @@ __all__ = [
     "ProseBlock",
     "QuarantineRecord",
     "TableBlock",
+    "build_lexical_tsquery",
     "build_minhash",
     "chunk_naive_fixed",
     "chunk_preserving_tables",
+    "compact_markdown_table",
     "compute_sha256",
     "deserialize_minhash",
     "evaluate_refusal_gate",
@@ -82,6 +84,19 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _IMAGE_PLACEHOLDER_RE = re.compile(r"<!--\s*image\s*-->", re.IGNORECASE)
+_LEXICAL_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+_LEXICAL_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "been", "between", "by",
+        "can", "did", "do", "does", "for", "from", "had", "has", "have", "how",
+        "in", "into", "is", "it", "its", "many", "more", "most", "much", "of",
+        "on", "or", "over", "specifically", "such", "than", "that", "the",
+        "their", "them", "there", "these", "they", "this", "those", "to",
+        "under", "was", "were", "what", "when", "where", "which", "who", "why",
+        "will", "with", "would",
+    }
+)
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
 
@@ -105,12 +120,13 @@ dense AS (
 lexical AS (
     SELECT
         chunk_id,
-        ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) AS bm25_score,
+        ts_rank_cd(content_tsv, to_tsquery('english', %s), 1 | 32) AS bm25_score,
         ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) DESC
+            ORDER BY ts_rank_cd(content_tsv, to_tsquery('english', %s), 1 | 32) DESC
         ) AS lexical_rank
     FROM filtered
-    WHERE content_tsv @@ websearch_to_tsquery('english', %s)
+    WHERE %s <> ''
+      AND content_tsv @@ to_tsquery('english', %s)
     ORDER BY bm25_score DESC
     LIMIT %s
 ),
@@ -278,6 +294,52 @@ def deserialize_minhash(blob: bytes, *, num_perm: int = MINHASH_NUM_PERM) -> Min
     return MinHash(num_perm=num_perm, hashvalues=list(values), scheme=MINHASH_SCHEME)
 
 
+def build_lexical_tsquery(query: str, *, max_terms: int = 24) -> str:
+    """Build an OR-joined PostgreSQL `to_tsquery('english', ...)` expression from natural language.
+
+    Avoids `websearch_to_tsquery` AND-ing every word of a long question (which returns 0 hits
+    whenever any single phrasing word is absent from the document). Every emitted token matches
+    `[A-Za-z0-9]+`, making the expression safe for `to_tsquery`.
+    """
+    seen: set[str] = set()
+    terms: list[str] = []
+    for raw in _LEXICAL_TOKEN_RE.findall(query):
+        token = raw.lower()
+        if len(token) < 2 and not token.isdigit():
+            continue
+        if token in _LEXICAL_STOPWORDS or token in seen:
+            continue
+        seen.add(token)
+        terms.append(token)
+        if len(terms) >= max_terms:
+            break
+    return " | ".join(terms)
+
+
+def _compact_sep_cell(cell: str) -> str:
+    stripped = cell.strip()
+    left = ":" if stripped.startswith(":") else ""
+    right = ":" if stripped.endswith(":") else ""
+    return f"{left}---{right}"
+
+
+def compact_markdown_table(table_md: str) -> str:
+    """Strip excess Docling column padding and separator dashes from a Markdown pipe table."""
+    out_lines: list[str] = []
+    for raw_line in table_md.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        inner = stripped.strip("|")
+        cells = inner.split("|")
+        if _TABLE_SEP_RE.match(stripped):
+            compacted = [_compact_sep_cell(c) for c in cells]
+        else:
+            compacted = [_MULTI_SPACE_RE.sub(" ", c.strip()) for c in cells]
+        out_lines.append("| " + " | ".join(compacted) + " |")
+    return "\n".join(out_lines)
+
+
 def _strip_image_placeholders(text: str) -> tuple[str, int]:
     """Remove Docling `<!-- image -->` HTML comments and return `(remaining_text, count)`."""
     cleaned, count = _IMAGE_PLACEHOLDER_RE.subn("", text)
@@ -345,7 +407,7 @@ def parse_markdown_blocks(markdown: str) -> list[MarkdownBlock]:
             while idx < len(lines) and _is_pipe_row(lines[idx]):
                 table_lines.append(lines[idx].rstrip())
                 idx += 1
-            blocks.append(TableBlock(raw_markdown="\n".join(table_lines)))
+            blocks.append(TableBlock(raw_markdown=compact_markdown_table("\n".join(table_lines))))
             continue
 
         prose_buf.append(line.rstrip())
@@ -1155,6 +1217,7 @@ class Corpus:
 
         async with self._pool.connection() as conn, conn.cursor() as cur:
             if self._profile.use_hybrid_rrf:
+                lexical_query = build_lexical_tsquery(query)
                 await cur.execute(
                     _HYBRID_SQL,
                     (
@@ -1168,9 +1231,10 @@ class Corpus:
                         vec_literal,
                         vec_literal,
                         candidate_k,
-                        query,
-                        query,
-                        query,
+                        lexical_query,
+                        lexical_query,
+                        lexical_query,
+                        lexical_query,
                         candidate_k,
                         self._profile.rrf_k,
                         self._profile.rrf_k,

@@ -14,8 +14,10 @@ from hardened_doc_rag.corpus import (
     MINHASH_NUM_PERM,
     DiskCachedPdfExtractor,
     ExtractedRawPage,
+    build_lexical_tsquery,
     build_minhash,
     chunk_preserving_tables,
+    compact_markdown_table,
     compute_sha256,
     deserialize_minhash,
     evaluate_refusal_gate,
@@ -116,6 +118,24 @@ class TestQuarantineGate:
         assert calls == 1
         assert first == second
         assert first[0].markdown == "# Cached Page"
+
+    def test_compact_markdown_table_strips_docling_padding(self) -> None:
+        padded = (
+            "| ACCOUNT            | AMOUNT           |\n"
+            "|--------------------|:----------------:|\n"
+            "| 1089200   UTILITY  |   18,443.87      |"
+        )
+        compacted = compact_markdown_table(padded)
+        assert compacted == (
+            "| ACCOUNT | AMOUNT |\n"
+            "| --- | :---: |\n"
+            "| 1089200 UTILITY | 18,443.87 |"
+        )
+
+    def test_build_lexical_tsquery_extracts_or_terms_safely(self) -> None:
+        q = "How much funding was designated under code 1089200 (utility & bulk-buying)?"
+        assert build_lexical_tsquery(q) == "funding | designated | code | 1089200 | utility | bulk | buying"
+        assert build_lexical_tsquery("??? !!!") == ""
 
     def test_garbled_encoding_is_quarantined_in_v3_but_passes_v1(self) -> None:
         source = _sample_source()
