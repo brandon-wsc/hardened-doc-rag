@@ -1,0 +1,25 @@
+# ADR 0004: Four Deep Domain Owners and Declarative Evaluation Profiles
+
+## Status
+
+Active
+
+## Context
+
+Splitting ingestion and retrieval across loose procedural scripts (`01_fetch`, `02_parse`, `03_chunk`, `04_embed`) duplicates database logic, scatters invariants, and makes A/B benchmarking between Naive RAG and Hardened RAG error-prone.
+
+## Decision
+
+1. Organize core logic around four framework-free domain owners under `src/hardened_doc_rag/`:
+   - `Corpus` (`corpus.py`): PDF extraction orchestration, deterministic quarantine rules, table-preserving Markdown chunking, MinHash LSH deduplication, transactional Postgres staging/indexing, single-CTE hybrid retrieval (`_HYBRID_SQL`), and deterministic refusal gating (`evaluate_refusal_gate`).
+   - `QueryEngine` (`query_engine.py`): orchestrates `Corpus.retrieve(...)`, short-circuits `RefusedRetrieval` before generation, runs strict JSON Schema streaming, verifies citations, and executes bounded self-healing retries.
+   - `AccessGate` (`access.py`): Magic Link HMAC token/cookie signing, per-session sliding-window rate limits, and global daily turn budget.
+   - `ModelProvider` (`providers.py`): narrow protocol isolating external OpenAI/OpenRouter embedding and structured streaming calls.
+2. Keep all four core modules plus `types.py` and `config.py` free of web/UI frameworks (`fastapi`, `starlette`, `chainlit`, `uvicorn`), enforced by `scripts/check-boundaries.py`.
+3. Represent benchmark configurations declaratively via `PROFILES` (`v1_naive`, `v2_hybrid_table`, `v3_hardened`) in `types.py` so ingestion, retrieval, and evaluation share one source of truth.
+
+## Consequences
+
+- Unit and Postgres integration tests can drive the entire core without starting HTTP servers or calling external APIs.
+- Adding or comparing RAG variants requires changing declarative `ProfileConfig` fields rather than forking pipelines.
+- Contract changes to `src/hardened_doc_rag/types.py` require an accompanying ADR update (enforced by CI contract-drift gate).

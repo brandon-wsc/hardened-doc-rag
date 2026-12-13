@@ -89,6 +89,11 @@ class _StaticExtractor:
         return self._pages[str(source.doc_id)]
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
 async def _run_doctor(database_url: str) -> dict[str, Any]:
     async with await psycopg.AsyncConnection.connect(database_url) as conn, conn.cursor() as cur:
         await cur.execute("SELECT version()")
@@ -139,7 +144,8 @@ async def _prove_quarantine_fk(pool: AsyncConnectionPool, provider: _Determinist
             "SELECT staging_id FROM doc_staging WHERE doc_id = 'verify_bad' AND status = 'QUARANTINED' LIMIT 1"
         )
         row = await cur.fetchone()
-        assert row is not None, "Expected QUARANTINED staging row"
+        if row is None:
+            raise RuntimeError("Expected QUARANTINED staging row")
         quarantined_id = row[0]
         zero_vec = "[" + ",".join(["0"] * VECTOR_DIMENSIONS) + "]"
         try:
@@ -157,9 +163,18 @@ async def _prove_quarantine_fk(pool: AsyncConnectionPool, provider: _Determinist
             fk_sqlstate = exc.sqlstate
             await conn.rollback()
 
-    assert report.total_quarantined_pages == 2
-    assert report.total_indexed_pages == 0
-    assert fk_sqlstate == "23503", f"Expected SQLSTATE 23503 ForeignKeyViolation, got {fk_sqlstate}"
+    _require(
+        report.total_quarantined_pages == 2,
+        f"Expected 2 quarantined pages, got {report.total_quarantined_pages}",
+    )
+    _require(
+        report.total_indexed_pages == 0,
+        f"Expected 0 indexed pages, got {report.total_indexed_pages}",
+    )
+    _require(
+        fk_sqlstate == "23503",
+        f"Expected SQLSTATE 23503 ForeignKeyViolation, got {fk_sqlstate}",
+    )
     return {
         "passed": True,
         "quarantined_pages": report.total_quarantined_pages,
@@ -199,10 +214,18 @@ async def _prove_hybrid_refusal(pool: AsyncConnectionPool, provider: _Determinis
     ).collect()
     calls_after_ood = provider.stream_calls
 
-    assert isinstance(in_domain, AnsweredOutcome)
-    assert in_domain.answer.citations[0].page_number == 1
-    assert isinstance(out_of_domain, RefusedOutcome)
-    assert calls_after_ood == calls_after_in_domain, "Refused query must NOT call LLM"
+    if not isinstance(in_domain, AnsweredOutcome):
+        raise RuntimeError(f"Expected AnsweredOutcome, got {type(in_domain).__name__}")
+    _require(
+        in_domain.answer.citations[0].page_number == 1,
+        f"Expected citation page 1, got {in_domain.answer.citations[0].page_number}",
+    )
+    if not isinstance(out_of_domain, RefusedOutcome):
+        raise RuntimeError(f"Expected RefusedOutcome, got {type(out_of_domain).__name__}")
+    _require(
+        calls_after_ood == calls_after_in_domain,
+        f"Refused query must NOT call LLM (delta={calls_after_ood - calls_after_in_domain})",
+    )
     return {
         "passed": True,
         "in_domain_outcome": "AnsweredOutcome",
@@ -239,11 +262,11 @@ async def _prove_idempotent_reingest(pool: AsyncConnectionPool, provider: _Deter
     src_copy = PdfSource(doc_id=DocId("verify_idem_copy"), domain=DomainId("finance"), raw_bytes=b"%PDF-idem-v2")
     dup_copy = await corpus.ingest([src_copy], force_reingest=True)
 
-    assert first.documents[0].indexed_pages == 1
-    assert second.documents[0].skipped_idempotent is True
-    assert revised.documents[0].indexed_pages == 1
-    assert revised.documents[0].quarantined_pages == 0
-    assert dup_copy.documents[0].quarantined_pages == 1
+    _require(first.documents[0].indexed_pages == 1, f"Expected first indexed_pages=1, got {first.documents[0].indexed_pages}")
+    _require(second.documents[0].skipped_idempotent is True, "Expected second ingest skipped_idempotent=True")
+    _require(revised.documents[0].indexed_pages == 1, f"Expected revised indexed_pages=1, got {revised.documents[0].indexed_pages}")
+    _require(revised.documents[0].quarantined_pages == 0, f"Expected revised quarantined_pages=0, got {revised.documents[0].quarantined_pages}")
+    _require(dup_copy.documents[0].quarantined_pages == 1, f"Expected dup_copy quarantined_pages=1, got {dup_copy.documents[0].quarantined_pages}")
     return {
         "passed": True,
         "first_indexed": first.documents[0].indexed_pages,

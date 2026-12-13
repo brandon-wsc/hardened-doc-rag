@@ -38,6 +38,7 @@ dev = [
     "basedpyright>=1.25.0",
     "pytest>=8.3.4",
     "pytest-asyncio>=0.25.0",
+    "pytest-cov>=6.0.0",
     "ruff>=0.9.0",
 ]
 
@@ -51,6 +52,9 @@ packages = ["src/hardened_doc_rag"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "integration: tests requiring a live PostgreSQL 16 + pgvector database (DATABASE_URL)",
+]
 
 [tool.ruff]
 target-version = "py312"

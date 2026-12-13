@@ -70,7 +70,64 @@ jobs:
       - name: Mechanical boundary lint
         run: python3 scripts/check-boundaries.py
       - name: Unit tests (pytest)
-        run: uv run pytest -v
+        run: uv run pytest -v -m "not integration"
+
+  postgres_integration:
+    name: Postgres integration tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: hardened_doc_rag
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag_dev_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rag -d hardened_doc_rag"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
+      - name: Full test suite with Postgres + coverage floor
+        env:
+          DATABASE_URL: postgresql://rag:rag_dev_password@localhost:5432/hardened_doc_rag
+        run: uv run pytest -v --cov=hardened_doc_rag --cov-report=term-missing --cov-fail-under=80
+
+  contract_drift:
+    name: Contract-drift gate
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require ADR update when schema or core types change
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
+          contract_hits=$(printf '%s\n' "$changed" | grep -E '^(sql/schema\.sql|src/hardened_doc_rag/types\.py)$' || true)
+          if [ -z "$contract_hits" ]; then
+            echo "No contract files changed."
+            exit 0
+          fi
+          adr_hits=$(printf '%s\n' "$changed" | grep -E '^docs/adr/.+\.md$' || true)
+          if [ -z "$adr_hits" ]; then
+            echo "::error::Contract file(s) changed without an accompanying docs/adr/*.md update:"
+            printf '%s\n' "$contract_hits"
+            exit 1
+          fi
+          echo "Contract change paired with ADR update:"
+          printf '%s\n' "$adr_hits"
 
   secrets:
     name: gitleaks
