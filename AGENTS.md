@@ -12,6 +12,7 @@ Production-grade, fault-tolerant PDF RAG system evaluated against `Salesforce/Un
 |---------|-----------|-------|
 | Domain glossary | [`CONTEXT.md`](CONTEXT.md) | Terms only — no implementation |
 | Active decisions (ADR) | [`docs/adr/`](docs/adr/) | Active decisions only (git keeps history); ADR changes (create/rewrite/delete) require human approval |
+| Testing layers | [`docs/TESTING.md`](docs/TESTING.md) | Unit vs Postgres integration vs live-surface self-harness |
 
 ## Hard boundaries
 
@@ -36,7 +37,7 @@ uv sync --frozen
 uv run ruff check .
 uv run basedpyright
 python3 scripts/check-boundaries.py
-uv run pytest -v
+uv run pytest -v -m "not integration"
 
 # Verify pr-gate payload matrix
 scripts/test-pr-gate.sh

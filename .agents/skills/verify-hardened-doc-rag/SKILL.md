@@ -5,7 +5,7 @@ description: "Project-local self-harness for hardened-doc-rag (Core + Docker Pos
 
 # Verify `hardened-doc-rag` (Core + Docker Postgres)
 
-Drives `hardened-doc-rag`'s core domain modules (`Corpus`, `QueryEngine`, `AccessGate`) against a real **PostgreSQL 16 + `pgvector` + `tsvector`** instance started from [`docker-compose.yml`](../../../docker-compose.yml), using a deterministic local `ModelProvider` stub (zero live OpenRouter/OpenAI network calls).
+Drives `hardened-doc-rag`'s core domain modules (`Corpus`, `QueryEngine`) against a real **PostgreSQL 16 + `pgvector` + `tsvector`** instance started from [`docker-compose.yml`](../../../docker-compose.yml), using a deterministic local `ModelProvider` stub (zero live OpenRouter/OpenAI network calls).
 
 > **Scope note:** This harness covers the Core + PostgreSQL surface. Extend the feature map when `web.py`, `chainlit_ui.py`, and `cli.py` land.
 

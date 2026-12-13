@@ -10,9 +10,16 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT / "src" / "hardened_doc_rag"
 
-BANNED_FRAMEWORKS = {"langchain", "langchain_core", "langchain_community", "llama_index"}
+BANNED_FRAMEWORK_PREFIXES = ("langchain", "llama_index", "pydantic_ai")
 WEB_FRAMEWORKS = {"fastapi", "starlette", "chainlit", "uvicorn"}
-FRAMEWORK_FREE_MODULES = {"types.py", "config.py", "corpus.py", "query_engine.py", "access.py", "providers.py"}
+FRAMEWORK_FREE_PATHS = {
+    pathlib.Path("src/hardened_doc_rag") / name
+    for name in ("types.py", "config.py", "corpus.py", "query_engine.py", "access.py", "providers.py")
+}
+
+
+def _is_banned_framework(mod: str) -> bool:
+    return any(mod == prefix or mod.startswith(f"{prefix}_") for prefix in BANNED_FRAMEWORK_PREFIXES)
 
 
 def imported_top_modules(path: pathlib.Path) -> list[tuple[int, str]]:
@@ -32,14 +39,14 @@ def main() -> int:
     for py_file in sorted(SRC_DIR.rglob("*.py")):
         rel = py_file.relative_to(ROOT)
         for lineno, mod in imported_top_modules(py_file):
-            if mod in BANNED_FRAMEWORKS:
+            if _is_banned_framework(mod):
                 violations.append(
                     f"{rel}:{lineno}: banned RAG framework import '{mod}' "
                     "(AGENTS.md Hard Boundary #1: use native LLM SDKs directly)"
                 )
-            if py_file.name in FRAMEWORK_FREE_MODULES and mod in WEB_FRAMEWORKS:
+            if rel in FRAMEWORK_FREE_PATHS and mod in WEB_FRAMEWORKS:
                 violations.append(
-                    f"{rel}:{lineno}: web/UI framework import '{mod}' inside core module '{py_file.name}' "
+                    f"{rel}:{lineno}: web/UI framework import '{mod}' inside core module '{rel}' "
                     "(keep core domain modules framework-free)"
                 )
 
