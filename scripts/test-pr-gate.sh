@@ -828,7 +828,7 @@ assert "branch='${{ github.head_ref }}'" not in text
 assert "scripts/test-pr-gate.sh" in text
 assert "edited" in text
 receipt = (root / ".github/workflows/review-receipt.yml").read_text()
-assert "pull_request_target:" in receipt
+assert "pull_request:" in receipt
 assert "edited" in receipt
 assert "ref: ${{ github.event.pull_request.base.sha }}" in receipt
 assert "check-review-receipt.py" in receipt
