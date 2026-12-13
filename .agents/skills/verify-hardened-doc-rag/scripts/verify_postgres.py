@@ -14,9 +14,11 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
+from hardened_doc_rag.access import COOKIE_NAME, AccessGate, AccessPolicy
 from hardened_doc_rag.corpus import Corpus, ExtractedRawPage
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
@@ -37,6 +39,7 @@ from hardened_doc_rag.types import (
     SearchFilter,
     Vector,
 )
+from hardened_doc_rag.web import create_app
 
 
 class _DeterministicProvider:
@@ -276,6 +279,76 @@ async def _prove_idempotent_reingest(pool: AsyncConnectionPool, provider: _Deter
     }
 
 
+async def _prove_web_auth_and_sse(
+    pool: AsyncConnectionPool[Any],
+    provider: _DeterministicProvider,
+) -> dict[str, Any]:
+    corpus = Corpus(
+        pool,
+        provider,
+        profile=PROFILES[ProfileName.V3_HARDENED],
+        extractor=_StaticExtractor({}),
+    )
+    await corpus.ensure_ready()
+    engine = QueryEngine(corpus, provider)
+    gate = AccessGate(
+        AccessPolicy(
+            magic_token="verify-magic-token-12345",
+            hmac_secret="v" * 32,
+            per_session_limit=2,
+            daily_global_budget=10,
+        )
+    )
+    app = create_app(engine=engine, gate=gate)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://verify.local") as client:
+        health = await client.get("/healthz")
+        _require(health.status_code == 200, f"Expected /healthz 200, got {health.status_code}")
+
+        spoof = await client.get("/api/me", headers={"X-Authenticated-User": "spoofed_admin"})
+        _require(spoof.status_code == 401, f"Expected spoofed header 401, got {spoof.status_code}")
+
+        login = await client.get(
+            "/api/me?token=verify-magic-token-12345",
+            follow_redirects=False,
+        )
+        _require(login.status_code == 303, f"Expected magic link 303, got {login.status_code}")
+        _require(COOKIE_NAME in login.headers.get("set-cookie", ""), "Expected session cookie")
+
+        in_dom = await client.post(
+            "/api/query",
+            json={"query": "What was Cloud operating margin?", "doc_id": "verify_10k"},
+        )
+        _require(in_dom.status_code == 200, f"Expected in-domain SSE 200, got {in_dom.status_code}")
+        _require("event: retrieval" in in_dom.text, "Expected SSE retrieval event")
+        _require("event: delta" in in_dom.text, "Expected SSE delta event")
+        _require("event: answer" in in_dom.text, "Expected SSE answer event")
+
+        calls_before_ood = provider.stream_calls
+        ood = await client.post(
+            "/api/query",
+            json={"query": "How do I bake sourdough bread?", "doc_id": "verify_10k"},
+        )
+        _require(ood.status_code == 200, f"Expected OOD SSE 200, got {ood.status_code}")
+        _require("event: retrieval" in ood.text, "Expected SSE retrieval event on OOD")
+        _require("event: refused" in ood.text, "Expected SSE refused event")
+        _require(provider.stream_calls == calls_before_ood, "OOD SSE must not invoke LLM")
+
+        limited = await client.post("/api/query", json={"query": "Third turn"})
+        _require(limited.status_code == 429, f"Expected 429 rate limit, got {limited.status_code}")
+        _require("retry-after" in limited.headers, "Expected Retry-After header on 429")
+
+    return {
+        "passed": True,
+        "spoof_status": spoof.status_code,
+        "magic_link_status": login.status_code,
+        "sse_in_domain_has_answer": True,
+        "sse_ood_refused_with_zero_llm": True,
+        "rate_limit_status": limited.status_code,
+    }
+
+
 async def _run(mode: str, database_url: str, evidence_dir: pathlib.Path | None) -> int:
     if mode == "doctor":
         result = await _run_doctor(database_url)
@@ -296,6 +369,10 @@ async def _run(mode: str, database_url: str, evidence_dir: pathlib.Path | None) 
             results["checks"]["hybrid_refusal"] = await _prove_hybrid_refusal(pool, provider)
         if mode in ("idempotent-reingest", "full"):
             results["checks"]["idempotent_reingest"] = await _prove_idempotent_reingest(pool, provider)
+        if mode in ("web-sse", "full"):
+            if mode == "web-sse":
+                await _prove_hybrid_refusal(pool, provider)
+            results["checks"]["web_sse"] = await _prove_web_auth_and_sse(pool, provider)
 
     results["all_passed"] = all(c.get("passed") for c in results["checks"].values())
     if evidence_dir is not None:
@@ -322,7 +399,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--mode",
-        choices=["doctor", "quarantine-fk", "hybrid-refusal", "idempotent-reingest", "full"],
+        choices=[
+            "doctor",
+            "quarantine-fk",
+            "hybrid-refusal",
+            "idempotent-reingest",
+            "web-sse",
+            "full",
+        ],
         default="full",
     )
     parser.add_argument("--evidence-dir", type=pathlib.Path, default=None)

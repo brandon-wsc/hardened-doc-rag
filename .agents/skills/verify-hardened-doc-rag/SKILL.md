@@ -1,13 +1,11 @@
 ---
 name: verify-hardened-doc-rag
-description: "Project-local self-harness for hardened-doc-rag (Core + Docker PostgreSQL 16 pgvector/tsvector surface). Use when proving schema quarantine FK enforcement, idempotent ingestion/re-ingestion, single-CTE hybrid retrieval, and deterministic refusal gating against a real Postgres container."
+description: "Project-local self-harness for hardened-doc-rag (Core + Docker PostgreSQL 16 + FastAPI Web/SSE surface). Use when proving schema quarantine FK enforcement, idempotent ingestion/re-ingestion, single-CTE hybrid retrieval, deterministic refusal gating, and Magic Link SSE/rate-limit enforcement against a real Postgres container."
 ---
 
-# Verify `hardened-doc-rag` (Core + Docker Postgres)
+# Verify `hardened-doc-rag` (Core + Docker Postgres + Web/SSE)
 
-Drives `hardened-doc-rag`'s core domain modules (`Corpus`, `QueryEngine`) against a real **PostgreSQL 16 + `pgvector` + `tsvector`** instance started from [`docker-compose.yml`](../../../docker-compose.yml), using a deterministic local `ModelProvider` stub (zero live OpenRouter/OpenAI network calls).
-
-> **Scope note:** This harness covers the Core + PostgreSQL surface. Extend the feature map when `web.py`, `chainlit_ui.py`, and `cli.py` land.
+Drives `hardened-doc-rag`'s core domain modules (`Corpus`, `QueryEngine`, `AccessGate`) and FastAPI HTTP/SSE layer (`web.py`) against a real **PostgreSQL 16 + `pgvector` + `tsvector`** instance started from [`docker-compose.yml`](../../../docker-compose.yml), using a deterministic local `ModelProvider` stub (zero live OpenRouter/OpenAI network calls).
 
 ## Launch
 
@@ -49,7 +47,8 @@ Supported `--mode` values:
 - `quarantine-fk` — proves `doc_staging` quarantine + raw SQL `INSERT` into `document_chunks` for a `QUARANTINED` page fails with PostgreSQL `ForeignKeyViolation` (`fk_chunks_indexed_staging`)
 - `hybrid-refusal` — proves real `Corpus.ingest` + single-CTE `_HYBRID_SQL` retrieval + in-domain `AnsweredOutcome` + out-of-domain `RefusedOutcome` (0 LLM calls)
 - `idempotent-reingest` — proves identical re-ingest skips idempotently, revised bytes cascade old chunks and re-hydrate MinHash LSH without self-quarantining, and identical bytes under a new `doc_id` route to `EXACT_DUPLICATE`
-- `full` — runs all three feature proofs and writes `proof.json` + `summary.md` into `--evidence-dir`
+- `web-sse` — proves FastAPI `MagicLinkAuthMiddleware` header-spoof rejection, Magic Link cookie exchange, live Postgres-backed `/api/query` SSE streaming (`answer` + `refused`), and 429 rate-limit enforcement
+- `full` — runs all four feature proofs and writes `proof.json` + `summary.md` into `--evidence-dir`
 
 ## Evidence
 
@@ -75,5 +74,5 @@ ls -la "$EVIDENCE_DIR/proof.json" "$EVIDENCE_DIR/summary.md"
 
 ## Helpers
 
-- [scripts/verify_postgres.py](scripts/verify_postgres.py) — executable Python harness driving `Corpus` and `QueryEngine` against live PostgreSQL 16.
+- [scripts/verify_postgres.py](scripts/verify_postgres.py) — executable Python harness driving `Corpus`, `QueryEngine`, `AccessGate`, and `web.py` against live PostgreSQL 16.
 - [features/README.md](features/README.md) — maintained feature map for all verified journeys.

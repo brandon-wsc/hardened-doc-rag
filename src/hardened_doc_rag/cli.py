@@ -1,4 +1,4 @@
-"""Typer CLI entry point (`hardened-rag ingest | serve`)."""
+"""Typer CLI entry point (`hardened-rag ingest | eval | serve`)."""
 
 from __future__ import annotations
 
@@ -13,15 +13,23 @@ from psycopg_pool import AsyncConnectionPool
 
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
+from hardened_doc_rag.eval_harness import (
+    EvalCase,
+    load_eval_cases_from_jsonl,
+    load_unidoc_bench_finance,
+    render_comparison_markdown,
+    run_ab_benchmark,
+)
 from hardened_doc_rag.providers import make_provider
+from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
 from hardened_doc_rag.web import create_app_from_env
 
-__all__ = ["app", "load_pdf_sources", "main"]
+__all__ = ["app", "load_pdf_sources", "main", "parse_profile_list"]
 
 app = typer.Typer(
     name="hardened-rag",
-    help="Fault-tolerant PDF RAG CLI (ingest PDFs, serve FastAPI + Chainlit).",
+    help="Fault-tolerant PDF RAG CLI (ingest PDFs, run A/B eval, serve FastAPI + Chainlit).",
     no_args_is_help=True,
 )
 
@@ -109,6 +117,106 @@ def ingest(
         _run_ingest(sources, profile=profile, force=force, settings=AppSettings())
     )
     typer.echo(json.dumps(summary, indent=2))
+
+
+def parse_profile_list(raw: str) -> list[ProfileName]:
+    """Parse a deduplicated comma-separated list of ProfileName values."""
+    profiles = list(
+        dict.fromkeys(
+            ProfileName(part.strip()) for part in raw.split(",") if part.strip()
+        )
+    )
+    if not profiles:
+        raise ValueError("At least one retrieval profile must be specified")
+    return profiles
+
+
+async def _run_eval(
+    cases: list[EvalCase],
+    *,
+    profiles: list[ProfileName],
+    dataset_name: str,
+    top_k: int,
+    settings: AppSettings,
+) -> str:
+    provider = make_provider(settings)
+    async with AsyncConnectionPool(conninfo=settings.database_url, open=False) as pool:
+        engines: dict[ProfileName, QueryEngine] = {}
+        schema_ready = False
+        for profile in profiles:
+            corpus = Corpus(
+                pool,
+                provider,
+                profile=PROFILES[profile],
+                thresholds=settings.relevance_thresholds,
+            )
+            if not schema_ready:
+                await corpus.ensure_ready()
+                schema_ready = True
+            engines[profile] = QueryEngine(corpus, provider)
+        comparison = await run_ab_benchmark(
+            cases,
+            engines,
+            dataset_name=dataset_name,
+            top_k=top_k,
+        )
+    return render_comparison_markdown(comparison)
+
+
+@app.command(name="eval")
+def eval_cmd(
+    dataset: Annotated[
+        str,
+        typer.Option(
+            "--dataset",
+            help="Path to a JSONL eval file, or 'unidoc-finance' for Salesforce/UniDoc-Bench.",
+        ),
+    ] = "unidoc-finance",
+    profiles: Annotated[
+        str,
+        typer.Option(
+            "--profiles",
+            help="Comma-separated profiles to compare (v1_naive,v2_hybrid_table,v3_hardened).",
+        ),
+    ] = "v1_naive,v2_hybrid_table,v3_hardened",
+    top_k: Annotated[
+        int, typer.Option("--top-k", min=1, max=30, help="Retrieval top-K per query.")
+    ] = 5,
+    limit: Annotated[
+        int, typer.Option("--limit", min=1, help="Maximum in-domain cases to evaluate.")
+    ] = 25,
+    output: Annotated[
+        pathlib.Path | None,
+        typer.Option("--output", help="Optional Markdown file path to write results."),
+    ] = None,
+) -> None:
+    """Run reproducible V1/V2/V3 A/B evaluation and emit a Markdown comparison table."""
+    try:
+        parsed_profiles = parse_profile_list(profiles)
+        if dataset == "unidoc-finance":
+            cases = load_unidoc_bench_finance(limit=limit)
+            dataset_name = "Salesforce/UniDoc-Bench (finance)"
+        else:
+            ds_path = pathlib.Path(dataset)
+            cases = load_eval_cases_from_jsonl(ds_path, limit=limit)
+            dataset_name = ds_path.name
+        markdown = asyncio.run(
+            _run_eval(
+                cases,
+                profiles=parsed_profiles,
+                dataset_name=dataset_name,
+                top_k=top_k,
+                settings=AppSettings(),
+            )
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(markdown, encoding="utf-8")
+    typer.echo(markdown)
 
 
 @app.command()
