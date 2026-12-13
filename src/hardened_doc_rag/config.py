@@ -24,12 +24,12 @@ class AppSettings(BaseSettings):
     # OpenAI-compatible LLM configuration (works with OpenRouter via OPENAI_BASE_URL)
     openai_api_key: str = Field(default="")
     openai_base_url: str = Field(default="https://openrouter.ai/api/v1")
-    llm_model: str = Field(default="openai/gpt-4o-mini")
+    llm_model: str = Field(default="deepseek/deepseek-v4.1-flash-1017")
 
     # Optional separate embedding endpoint (falls back to openai_api_key / openai_base_url)
     embedding_api_key: str | None = Field(default=None)
     embedding_base_url: str | None = Field(default=None)
-    embedding_model: str = Field(default="openai/text-embedding-3-small")
+    embedding_model: str = Field(default="qwen/qwen3-embedding-8b")
     embedding_dimensions: int = Field(default=VECTOR_DIMENSIONS)
 
     # Access control & demo rate limits

@@ -12,11 +12,12 @@ import pytest
 from typer.testing import CliRunner
 
 from hardened_doc_rag.cli import app as cli_app
-from hardened_doc_rag.cli import parse_profile_list
+from hardened_doc_rag.cli import load_pdf_sources, parse_profile_list
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
     SYNTHETIC_OOD_CASES,
     EvalCase,
+    _parse_gt_image_paths,
     load_eval_cases_from_jsonl,
     percentile,
     render_comparison_markdown,
@@ -50,6 +51,7 @@ class _ProfileFakeCorpus:
     def __init__(self, profile_name: ProfileName, *, refuse_ood: bool) -> None:
         self.profile = PROFILES[profile_name]
         self._refuse_ood = refuse_ood
+        self.seen_filters: list[SearchFilter] = []
 
     async def retrieve(
         self,
@@ -58,7 +60,8 @@ class _ProfileFakeCorpus:
         filters: SearchFilter,
         top_k: int = 5,
     ) -> RetrievalDecision:
-        _ = (filters, top_k)
+        self.seen_filters.append(filters)
+        _ = top_k
         is_ood = "sourdough" in query.lower() or "world cup" in query.lower()
         if is_ood and self._refuse_ood:
             return RefusedRetrieval(
@@ -234,8 +237,44 @@ class TestEvalHarness:
         assert "| `v3_hardened` |" in md
         assert "100.0%" in md
 
+    async def test_corpus_wide_eval_clears_doc_id_filter(self) -> None:
+        cases = [
+            EvalCase(
+                case_id="fin_1",
+                query="What was Cloud operating margin?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+            ),
+        ]
+        corpus = _ProfileFakeCorpus(ProfileName.V3_HARDENED, refuse_ood=True)
+        engine = QueryEngine(cast(Corpus, corpus), _EvalProvider())
+
+        comparison = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: engine},
+            dataset_name="finance-corpus-wide",
+            top_k=5,
+            corpus_wide=True,
+        )
+        assert corpus.seen_filters == [SearchFilter(domain=DomainId("finance"), doc_id=None)]
+        assert comparison.corpus_wide is True
+        assert "corpus-wide" in render_comparison_markdown(comparison)
+
+    def test_parse_gt_image_paths_extracts_doc_and_page(self) -> None:
+        paths = [
+            "images/finance/6002966/6002966_page_0009.png",
+            "images/finance/6002966/6002966_page_0010.png",
+            "images/finance/6002966/6002966_page_0009.png",
+        ]
+        assert _parse_gt_image_paths(paths) == (("6002966", 9), ("6002966", 10))
+
 
 class TestEvalCli:
+    def test_load_pdf_sources_skips_macos_appledouble_files(self, tmp_path: pathlib.Path) -> None:
+        (tmp_path / "._hidden.pdf").write_bytes(b"appledouble")
+        (tmp_path / "12345.pdf").write_bytes(b"%PDF-1.4")
+        sources = load_pdf_sources(tmp_path, domain="finance")
+        assert [str(s.doc_id) for s in sources] == ["12345"]
     def test_parse_profile_list(self) -> None:
         assert parse_profile_list("v1_naive, v3_hardened, v1_naive") == [
             ProfileName.V1_NAIVE,

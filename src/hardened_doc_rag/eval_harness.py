@@ -11,7 +11,8 @@ import importlib
 import json
 import math
 import pathlib
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter
@@ -55,6 +56,8 @@ class EvalCase:
     doc_id: DocId | None = None
     expected_pages: tuple[tuple[str, int], ...] = ()
     reference_answer: str = ""
+    answer_type: str = ""
+    question_type: str = ""
     is_out_of_domain: bool = False
 
 
@@ -97,6 +100,7 @@ class BenchmarkComparison:
     top_k: int
     generated_at_utc: str
     profiles: tuple[ProfileEvalMetrics, ...]
+    corpus_wide: bool = False
 
 
 SYNTHETIC_OOD_CASES: tuple[EvalCase, ...] = (
@@ -130,6 +134,23 @@ def percentile(values: Sequence[float], pct: float) -> float:
     ordered = sorted(values)
     rank = max(1, math.ceil((pct / 100.0) * len(ordered)))
     return float(ordered[min(rank - 1, len(ordered) - 1)])
+
+
+_GT_IMAGE_PAGE_RE = re.compile(r"(?:^|/)([^/]+)_page_(\d+)\.[^/.]+$")
+
+
+def _parse_gt_image_paths(raw_paths: Any) -> tuple[tuple[str, int], ...]:
+    """Extract `(doc_id, page_number)` pairs from UniDoc-Bench `gt_image_paths`."""
+    if not isinstance(raw_paths, (list, tuple)):
+        return ()
+    pairs: list[tuple[str, int]] = []
+    for item in raw_paths:
+        if not isinstance(item, str):
+            continue
+        match = _GT_IMAGE_PAGE_RE.search(item.strip())
+        if match:
+            pairs.append((match.group(1), int(match.group(2))))
+    return tuple(dict.fromkeys(pairs))
 
 
 def _parse_expected_pages(raw_pages: Any, default_doc_id: str | None) -> tuple[tuple[str, int], ...]:
@@ -192,6 +213,7 @@ def load_unidoc_bench_finance(
     *,
     limit: int = 25,
     include_synthetic_ood: bool = True,
+    doc_ids: Collection[str] | None = None,
 ) -> list[EvalCase]:
     """Load the finance subset from HuggingFace `Salesforce/UniDoc-Bench`."""
     try:
@@ -202,7 +224,12 @@ def load_unidoc_bench_finance(
             "Install optional extra via `uv sync --extra eval`."
         ) from exc
 
-    ds = datasets_mod.load_dataset("Salesforce/UniDoc-Bench", "finance", split="test")
+    ds = datasets_mod.load_dataset(
+        "Salesforce/UniDoc-Bench",
+        data_files={"finance": "data/finance-00000-of-00001.parquet"},
+        split="finance",
+    )
+    allowed_docs = set(doc_ids) if doc_ids is not None else None
     cases: list[EvalCase] = []
     for idx, row in enumerate(ds):
         if len(cases) >= limit:
@@ -210,19 +237,35 @@ def load_unidoc_bench_finance(
         raw_query = row.get("question") or row.get("query")
         if not isinstance(raw_query, str) or not raw_query.strip():
             continue
+
+        expected_pages = _parse_gt_image_paths(row.get("gt_image_paths"))
         raw_doc = row.get("doc_id") or row.get("document_id") or row.get("pdf_name")
         doc_str = str(raw_doc) if raw_doc else None
-        raw_pages = row.get("evidence_pages") or row.get("page_numbers") or []
-        if isinstance(raw_pages, int) and not isinstance(raw_pages, bool):
-            raw_pages = [raw_pages]
+        if not expected_pages:
+            raw_pages = row.get("evidence_pages") or row.get("page_numbers") or []
+            if isinstance(raw_pages, int) and not isinstance(raw_pages, bool):
+                raw_pages = [raw_pages]
+            expected_pages = _parse_expected_pages(raw_pages, doc_str)
+
+        unique_docs = {doc for doc, _ in expected_pages}
+        if doc_str is None and len(unique_docs) == 1:
+            doc_str = next(iter(unique_docs))
+
+        if allowed_docs is not None and (
+            not unique_docs or not unique_docs.issubset(allowed_docs)
+        ):
+            continue
+
         cases.append(
             EvalCase(
                 case_id=str(row.get("id", f"unidoc_fin_{idx}")),
                 query=raw_query.strip(),
-                domain=DomainId("finance"),
+                domain=DomainId(str(row.get("domain") or "finance")),
                 doc_id=DocId(doc_str) if doc_str else None,
-                expected_pages=_parse_expected_pages(raw_pages, doc_str),
+                expected_pages=expected_pages,
                 reference_answer=str(row.get("answer") or ""),
+                answer_type=str(row.get("answer_type") or ""),
+                question_type=str(row.get("question_type") or ""),
                 is_out_of_domain=False,
             )
         )
@@ -284,13 +327,19 @@ async def evaluate_profile(
     cases: Sequence[EvalCase],
     *,
     top_k: int = 5,
+    corpus_wide: bool = False,
 ) -> ProfileEvalMetrics:
-    """Run all evaluation cases against one QueryEngine profile and aggregate metrics."""
+    """Run all evaluation cases against one QueryEngine profile and aggregate metrics.
+
+    When `corpus_wide=True`, retrieval searches across all indexed documents in the
+    case's domain (`doc_id=None`) rather than scoping to `case.doc_id`.
+    """
     results: list[CaseEvalResult] = []
     for case in cases:
+        filter_doc_id = None if corpus_wide else case.doc_id
         req = QueryRequest(
             query=case.query,
-            filters=SearchFilter(domain=case.domain, doc_id=case.doc_id),
+            filters=SearchFilter(domain=case.domain, doc_id=filter_doc_id),
             top_k=top_k,
         )
         started = perf_counter()
@@ -333,25 +382,37 @@ async def run_ab_benchmark(
     *,
     dataset_name: str = "unidoc-bench-finance",
     top_k: int = 5,
+    corpus_wide: bool = False,
 ) -> BenchmarkComparison:
     """Run reproducible A/B evaluation across all provided profiles in order."""
     metrics: list[ProfileEvalMetrics] = []
     for profile, engine in engines_by_profile.items():
-        metrics.append(await evaluate_profile(profile, engine, cases, top_k=top_k))
+        metrics.append(
+            await evaluate_profile(
+                profile,
+                engine,
+                cases,
+                top_k=top_k,
+                corpus_wide=corpus_wide,
+            )
+        )
     return BenchmarkComparison(
         dataset_name=dataset_name,
         top_k=top_k,
         generated_at_utc=datetime.now(UTC).isoformat(),
         profiles=tuple(metrics),
+        corpus_wide=corpus_wide,
     )
 
 
 def render_comparison_markdown(comparison: BenchmarkComparison) -> str:
     """Render a clean Markdown A/B benchmark table suitable for `eval/results_comparison.md`."""
+    scope_label = "corpus-wide (all docs in domain)" if comparison.corpus_wide else "single-doc (filtered by doc_id)"
     lines = [
         "# Evaluation Comparison — `hardened-doc-rag`",
         "",
         f"- **Dataset:** `{comparison.dataset_name}`",
+        f"- **Retrieval Scope:** `{scope_label}`",
         f"- **Top-K:** `{comparison.top_k}`",
         f"- **Generated (UTC):** `{comparison.generated_at_utc}`",
         "",

@@ -39,7 +39,11 @@ def load_pdf_sources(path: pathlib.Path, *, domain: str) -> list[PdfSource]:
     if not path.exists():
         raise FileNotFoundError(f"Path does not exist: {path}")
 
-    pdf_files = [path] if path.is_file() else sorted(path.glob("*.pdf"))
+    pdf_files = (
+        [path]
+        if path.is_file()
+        else sorted(p for p in path.glob("*.pdf") if not p.name.startswith("."))
+    )
     if not pdf_files:
         raise ValueError(f"No PDF files found at: {path}")
 
@@ -137,6 +141,7 @@ async def _run_eval(
     profiles: list[ProfileName],
     dataset_name: str,
     top_k: int,
+    corpus_wide: bool,
     settings: AppSettings,
 ) -> str:
     provider = make_provider(settings)
@@ -159,6 +164,7 @@ async def _run_eval(
             engines,
             dataset_name=dataset_name,
             top_k=top_k,
+            corpus_wide=corpus_wide,
         )
     return render_comparison_markdown(comparison)
 
@@ -185,6 +191,20 @@ def eval_cmd(
     limit: Annotated[
         int, typer.Option("--limit", min=1, help="Maximum in-domain cases to evaluate.")
     ] = 25,
+    doc_ids: Annotated[
+        str | None,
+        typer.Option(
+            "--doc-ids",
+            help="Optional comma-separated doc_ids to filter UniDoc-Bench cases.",
+        ),
+    ] = None,
+    corpus_wide: Annotated[
+        bool,
+        typer.Option(
+            "--corpus-wide/--single-doc",
+            help="Search across all indexed documents in domain (default) vs filter by case doc_id.",
+        ),
+    ] = True,
     output: Annotated[
         pathlib.Path | None,
         typer.Option("--output", help="Optional Markdown file path to write results."),
@@ -194,7 +214,12 @@ def eval_cmd(
     try:
         parsed_profiles = parse_profile_list(profiles)
         if dataset == "unidoc-finance":
-            cases = load_unidoc_bench_finance(limit=limit)
+            doc_id_filter = (
+                {part.strip() for part in doc_ids.split(",") if part.strip()}
+                if doc_ids
+                else None
+            )
+            cases = load_unidoc_bench_finance(limit=limit, doc_ids=doc_id_filter)
             dataset_name = "Salesforce/UniDoc-Bench (finance)"
         else:
             ds_path = pathlib.Path(dataset)
@@ -206,6 +231,7 @@ def eval_cmd(
                 profiles=parsed_profiles,
                 dataset_name=dataset_name,
                 top_k=top_k,
+                corpus_wide=corpus_wide,
                 settings=AppSettings(),
             )
         )
