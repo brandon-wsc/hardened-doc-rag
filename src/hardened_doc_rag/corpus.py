@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import os
 import re
 import struct
 from collections import Counter
@@ -50,6 +52,7 @@ from hardened_doc_rag.types import (
 __all__ = [
     "Corpus",
     "CorpusStatusSummary",
+    "DiskCachedPdfExtractor",
     "DocumentIngestStatus",
     "ExtractedRawPage",
     "HeadingBlock",
@@ -78,6 +81,7 @@ MAX_GARBLED_RATIO = 0.05
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+_IMAGE_PLACEHOLDER_RE = re.compile(r"<!--\s*image\s*-->", re.IGNORECASE)
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
 
@@ -272,6 +276,12 @@ def serialize_minhash(mh: MinHash) -> bytes:
 def deserialize_minhash(blob: bytes, *, num_perm: int = MINHASH_NUM_PERM) -> MinHash:
     values = struct.unpack(f">{num_perm}Q", blob)
     return MinHash(num_perm=num_perm, hashvalues=list(values), scheme=MINHASH_SCHEME)
+
+
+def _strip_image_placeholders(text: str) -> tuple[str, int]:
+    """Remove Docling `<!-- image -->` HTML comments and return `(remaining_text, count)`."""
+    cleaned, count = _IMAGE_PLACEHOLDER_RE.subn("", text)
+    return cleaned.strip(), count
 
 
 def _garbled_char_ratio(text: str) -> float:
@@ -515,7 +525,14 @@ def inspect_page(
     has_table = any(isinstance(b, TableBlock) for b in blocks)
 
     if profile.enable_quarantine:
-        if len(normalized) < MIN_TEXT_CHARS and not has_table:
+        prose_text, image_count = _strip_image_placeholders(normalized)
+        if len(prose_text) < MIN_TEXT_CHARS and not has_table:
+            detail = (
+                f"Image-only page ({image_count} image placeholder(s), "
+                f"{len(prose_text)} prose chars < {MIN_TEXT_CHARS})"
+                if image_count > 0
+                else f"Only {len(prose_text)} chars extracted (< {MIN_TEXT_CHARS})"
+            )
             return _make_quarantined(
                 staging_id=staging_id,
                 source=source,
@@ -523,7 +540,7 @@ def inspect_page(
                 file_sha256=file_sha256,
                 content_sha256=content_sha,
                 reason=QuarantineReason.INSUFFICIENT_TEXT,
-                detail=f"Only {len(normalized)} chars extracted (< {MIN_TEXT_CHARS})",
+                detail=detail,
             )
         garbled = _garbled_char_ratio(normalized)
         if garbled > MAX_GARBLED_RATIO:
@@ -706,6 +723,80 @@ class _DoclingWithFallbackExtractor:
         return pages
 
 
+class DiskCachedPdfExtractor:
+    """Content-addressed disk cache (`<sha256>.json`) wrapping a `PdfExtractor`.
+
+    Avoids re-running expensive Docling layout/table parsing when iterating on
+    chunking, quarantine rules, deduplication, or embedding models.
+    """
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        inner: PdfExtractor | None = None,
+    ) -> None:
+        self._cache_dir = cache_dir
+        self._inner: PdfExtractor = inner or _DoclingWithFallbackExtractor()
+
+    def _cache_path(self, file_sha256: Sha256Hex) -> Path:
+        return self._cache_dir / f"{file_sha256}.json"
+
+    def _load_cached(self, path: Path) -> list[ExtractedRawPage] | None:
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw_pages = payload.get("pages") if isinstance(payload, dict) else None
+            if not isinstance(raw_pages, list) or not raw_pages:
+                return None
+            return [
+                ExtractedRawPage(
+                    page_number=int(item["page_number"]),
+                    markdown=str(item["markdown"]),
+                    parser_used=str(item["parser_used"]),
+                )
+                for item in raw_pages
+            ]
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
+
+    def _write_cached(
+        self,
+        path: Path,
+        *,
+        doc_id: DocId,
+        file_sha256: Sha256Hex,
+        pages: Sequence[ExtractedRawPage],
+    ) -> None:
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "doc_id": str(doc_id),
+            "file_sha256": str(file_sha256),
+            "pages": [
+                {
+                    "page_number": p.page_number,
+                    "markdown": p.markdown,
+                    "parser_used": p.parser_used,
+                }
+                for p in pages
+            ],
+        }
+        tmp_path = self._cache_dir / f".{file_sha256}.{os.getpid()}.{uuid4().hex}.tmp"
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(path)
+
+    async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+        file_sha = compute_sha256(source.raw_bytes)
+        cache_path = self._cache_path(file_sha)
+        cached = self._load_cached(cache_path)
+        if cached is not None:
+            return cached
+        pages = await self._inner.extract_pages(source)
+        self._write_cached(cache_path, doc_id=source.doc_id, file_sha256=file_sha, pages=pages)
+        return pages
+
+
 # ---------------------------------------------------------------------------
 # Deep Corpus domain owner (PostgreSQL + pgvector + tsvector)
 # ---------------------------------------------------------------------------
@@ -730,6 +821,7 @@ class Corpus:
         thresholds: RelevanceThresholds = _DEFAULT_THRESHOLDS,
         profile: ProfileConfig = PROFILES[ProfileName.V3_HARDENED],
         extractor: PdfExtractor | None = None,
+        parse_cache_dir: Path | None = None,
     ) -> None:
         if provider.dimensions != VECTOR_DIMENSIONS:
             raise ValueError(
@@ -740,7 +832,12 @@ class Corpus:
         self._provider = provider
         self._thresholds = thresholds
         self._profile = profile
-        self._extractor: PdfExtractor = extractor or _DoclingWithFallbackExtractor()
+        if extractor is not None:
+            self._extractor = extractor
+        elif parse_cache_dir is not None:
+            self._extractor = DiskCachedPdfExtractor(parse_cache_dir)
+        else:
+            self._extractor = _DoclingWithFallbackExtractor()
         self._exact_seen: set[Sha256Hex] = set()
         self._lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
 

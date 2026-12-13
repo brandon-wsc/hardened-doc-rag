@@ -39,6 +39,9 @@ class AppSettings(BaseSettings):
     per_session_window_seconds: int = Field(default=600, ge=1)
     daily_global_budget: int = Field(default=150, ge=1)
 
+    # Optional disk cache for extracted PDF Markdown pages (avoids re-running Docling)
+    parse_cache_dir: str | None = Field(default=None)
+
     # Deterministic refusal gate thresholds
     min_dense_similarity: float = Field(default=0.35, ge=0.0, le=1.0)
     lexical_rescue_dense_floor: float = Field(default=0.22, ge=0.0, le=1.0)

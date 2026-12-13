@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 from hardened_doc_rag.corpus import (
     MINHASH_LSH_THRESHOLD,
     MINHASH_NUM_PERM,
+    DiskCachedPdfExtractor,
     ExtractedRawPage,
     build_minhash,
     chunk_preserving_tables,
@@ -81,6 +83,39 @@ class TestQuarantineGate:
         )
         assert isinstance(outcome, QuarantinedPage)
         assert outcome.reason == QuarantineReason.EMPTY_PAGE
+
+    def test_image_placeholder_only_page_is_quarantined_even_above_40_raw_chars(self) -> None:
+        source = _sample_source()
+        raw_md = "\n\n".join(["<!-- image -->"] * 4)  # 62 raw chars, 0 prose chars
+        outcome = inspect_page(
+            ExtractedRawPage(page_number=8, markdown=raw_md, parser_used="docling"),
+            source=source,
+            file_sha256=compute_sha256(source.raw_bytes),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            exact_seen=set(),
+        )
+        assert isinstance(outcome, QuarantinedPage)
+        assert outcome.reason == QuarantineReason.INSUFFICIENT_TEXT
+        assert "4 image placeholder(s)" in outcome.detail
+
+    async def test_disk_cached_pdf_extractor_reuses_sha256_cache(self, tmp_path: Path) -> None:
+        calls = 0
+
+        class _CountingExtractor:
+            async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+                nonlocal calls
+                calls += 1
+                _ = source
+                return [ExtractedRawPage(page_number=1, markdown="# Cached Page", parser_used="docling")]
+
+        cached = DiskCachedPdfExtractor(tmp_path / "parse_cache", inner=_CountingExtractor())
+        src = _sample_source()
+
+        first = await cached.extract_pages(src)
+        second = await cached.extract_pages(src)
+        assert calls == 1
+        assert first == second
+        assert first[0].markdown == "# Cached Page"
 
     def test_garbled_encoding_is_quarantined_in_v3_but_passes_v1(self) -> None:
         source = _sample_source()

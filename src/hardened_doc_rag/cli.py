@@ -15,6 +15,7 @@ from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
     EvalCase,
+    ModelProviderAnswerJudge,
     load_eval_cases_from_jsonl,
     load_unidoc_bench_finance,
     render_comparison_markdown,
@@ -66,15 +67,20 @@ async def _run_ingest(
     *,
     profile: ProfileName,
     force: bool,
+    parse_cache_dir: pathlib.Path | None,
     settings: AppSettings,
 ) -> dict[str, Any]:
     provider = make_provider(settings)
+    resolved_cache_dir = parse_cache_dir or (
+        pathlib.Path(settings.parse_cache_dir) if settings.parse_cache_dir else None
+    )
     async with AsyncConnectionPool(conninfo=settings.database_url, open=False) as pool:
         corpus = Corpus(
             pool,
             provider,
             profile=PROFILES[profile],
             thresholds=settings.relevance_thresholds,
+            parse_cache_dir=resolved_cache_dir,
         )
         await corpus.ensure_ready()
         report = await corpus.ingest(sources, force_reingest=force)
@@ -109,6 +115,13 @@ def ingest(
     force: Annotated[
         bool, typer.Option("--force", help="Force re-ingestion even if content hash matches.")
     ] = False,
+    parse_cache_dir: Annotated[
+        pathlib.Path | None,
+        typer.Option(
+            "--parse-cache-dir",
+            help="Optional directory to cache extracted PDF page Markdown by file SHA-256.",
+        ),
+    ] = None,
 ) -> None:
     """Parse, quarantine, chunk, dedup, embed, and index PDFs into PostgreSQL."""
     try:
@@ -118,7 +131,13 @@ def ingest(
         raise typer.Exit(code=1) from exc
 
     summary = asyncio.run(
-        _run_ingest(sources, profile=profile, force=force, settings=AppSettings())
+        _run_ingest(
+            sources,
+            profile=profile,
+            force=force,
+            parse_cache_dir=parse_cache_dir,
+            settings=AppSettings(),
+        )
     )
     typer.echo(json.dumps(summary, indent=2))
 
@@ -142,9 +161,12 @@ async def _run_eval(
     dataset_name: str,
     top_k: int,
     corpus_wide: bool,
+    concurrency: int,
+    use_judge: bool,
     settings: AppSettings,
 ) -> str:
     provider = make_provider(settings)
+    judge = ModelProviderAnswerJudge(provider) if use_judge else None
     async with AsyncConnectionPool(conninfo=settings.database_url, open=False) as pool:
         engines: dict[ProfileName, QueryEngine] = {}
         schema_ready = False
@@ -165,6 +187,8 @@ async def _run_eval(
             dataset_name=dataset_name,
             top_k=top_k,
             corpus_wide=corpus_wide,
+            concurrency=concurrency,
+            judge=judge,
         )
     return render_comparison_markdown(comparison)
 
@@ -205,6 +229,17 @@ def eval_cmd(
             help="Search across all indexed documents in domain (default) vs filter by case doc_id.",
         ),
     ] = True,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", min=1, max=32, help="Max concurrent eval queries per profile."),
+    ] = 5,
+    judge: Annotated[
+        bool,
+        typer.Option(
+            "--judge/--no-judge",
+            help="Grade answer correctness against reference_answer via LLM-as-a-Judge.",
+        ),
+    ] = True,
     output: Annotated[
         pathlib.Path | None,
         typer.Option("--output", help="Optional Markdown file path to write results."),
@@ -232,6 +267,8 @@ def eval_cmd(
                 dataset_name=dataset_name,
                 top_k=top_k,
                 corpus_wide=corpus_wide,
+                concurrency=concurrency,
+                use_judge=judge,
                 settings=AppSettings(),
             )
         )
