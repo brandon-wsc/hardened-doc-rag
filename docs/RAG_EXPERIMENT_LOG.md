@@ -8,7 +8,7 @@ Living record of **RAG-intrinsic** observations, failure modes, hypotheses, and 
 
 ## 1. Experiment Runs
 
-Corpus for Runs 1–3: 6 real `finance` PDFs (84 pages total: `2025833`, `2698814`, `3331210`, `3702924`, `5913150`, `6360569`), 24 in-domain QAs (`text_only`: 8, `table_required`: 6, `image_plus_text_as_answer`: 6, `image_only`: 4) + 4 synthetic OOD queries. Parser: Docling. Embeddings: `qwen/qwen3-embedding-8b` (1536d).
+Corpus for Runs 1–4: 6 real `finance` PDFs (84 pages total: `2025833`, `2698814`, `3331210`, `3702924`, `5913150`, `6360569`), 24 in-domain QAs (`text_only`: 8, `table_required`: 6, `image_plus_text_as_answer`: 6, `image_only`: 4) + 4 synthetic OOD queries. Parser: Docling. Embeddings: `qwen/qwen3-embedding-8b` (1536d). VLM (R4 `v3_hardened` only): `nvidia/nemotron-3.5-super-vl:free`.
 
 | Run | Date (UTC) | Scope & Top-K | LLM | Profile | Page Recall@K | Citation Grounding | Answer Correctness | OOD Refusal | Notes |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -21,6 +21,9 @@ Corpus for Runs 1–3: 6 real `finance` PDFs (84 pages total: `2025833`, `269881
 | R3 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v1_naive` | 100.0% | 66.7% | 37.5% | 0.0% | Post OR-BM25 (`1 \| 32`) + table compaction |
 | R3 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v2_hybrid_table` | 95.8% | 66.7% | **37.5%** | 0.0% | `text_only` 50% -> 62.5%; `table_required` 50% -> 66.7% |
 | R3 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` | 95.8% | **70.8%** | **45.8%** | 75.0% -> **100.0%*** | *Calibrated `MIN_DENSE_SIMILARITY` 0.35 -> 0.38 restored 4/4 OOD refusal |
+| R4 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v1_naive` | 100.0% | 79.2% | 45.8% | 0.0% | Control (no VLM, no quarantine, dense-only); 2 failed validations |
+| R4 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v2_hybrid_table` | 95.8% | 70.8% | 33.3% | 0.0% | Control (no VLM, no healing); 5 failed validations |
+| R4 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` | 95.8% | **95.8%** | **66.7%** | **100.0%** | **+VLM chart extraction** (25/29 image pages enriched, 4 `NO_VISUAL_DATA`); **0 failed validations**, 2 healing retries |
 
 ---
 
@@ -37,7 +40,8 @@ Corpus for Runs 1–3: 6 real `finance` PDFs (84 pages total: `2025833`, `269881
   - `text_only` + `table_required` (n=14): **71.4%** Answer Correctness (10/14)
   - `image_plus_text_as_answer` (n=6): **16.7%** (1/6)
   - `image_only` (n=4): **0.0%** (0/4)
-- **Quarantine vs. Image-Only Pages:** Docling emits `<!-- image -->` HTML comments for figures. A page with 3+ images exceeds 40 raw characters (`<!-- image -->` x 3 = 46 chars) with 0 prose characters. Stripping `<!-- image -->` before measuring text length prevents image-only pages from polluting the text index while tagging them (`Image-only page (N image placeholder(s), ...)`) for future VLM captioning instead of treating them as corrupted garbage.
+- **Quarantine vs. Image-Only Pages:** Docling emits `<!-- image -->` HTML comments for figures. A page with 3+ images exceeds 40 raw characters (`<!-- image -->` x 3 = 46 chars) with 0 prose characters. Stripping `<!-- image -->` before measuring text length prevents decorative image-only pages from polluting the text index while tagging them for VLM inspection.
+- **Ingest-Time VLM Chart Extraction (R4):** Routing pages containing `<!-- image -->` (29/84 pages, 34.5%) through a VLM (`nvidia/nemotron-3.5-super-vl:free`, Markdown-table-first prompt, `NO_VISUAL_DATA` sentinel) *before* quarantine enriched 25 chart/figure pages while filtering 4 decorative pages. On `v3_hardened`, **Answer Correctness jumped from 45.8% -> 66.7% (+20.9 pp)** and **Citation Grounding jumped from 70.8% -> 95.8% (+25.0 pp)** with **0 failed validations** and **100.0% OOD refusal** — proving that ingest-time chart-to-Markdown-table extraction breaks the pure-text ceiling while preserving hybrid BM25 + dense retrieval and atomic table chunking.
 
 ### 2.3 PDF Table Parsing & Chunking Fidelity
 - **Layout parser cell drops:** Even with Docling TableFormer, dense multi-column financial grids occasionally drop individual cells (`MatchingPostProcessor: 2 of 300 pdf cells dropped` on `2025833` p.6), leaving a blank row (`CR 519 Sidewalks`) that causes the LLM to either report missing data or back-calculate an incorrect value.
@@ -63,7 +67,7 @@ Corpus for Runs 1–3: 6 real `finance` PDFs (84 pages total: `2025833`, `269881
 
 ## 3. Open RAG Backlog (Tracked as We Scale)
 
-- [ ] **VLM Captioning for Chart/Figure Pages:** Route pages containing `<!-- image -->` to a vision model at ingestion time to close the 0%–16.7% gap on `image_only` and `image_plus_text_as_answer` (50% of `UniDoc-Bench`).
+- [x] **VLM Captioning for Chart/Figure Pages:** Implemented in R4 (`v3_hardened` ingest-time chart-to-Markdown-table extraction with `NO_VISUAL_DATA` sentinel and content-addressed disk cache; lifted Answer Correctness 45.8% -> 66.7%). Future follow-up: evaluate query-time vision fallback for ultra-dense charts if needed at scale.
 - [ ] **Full-Page Recall@K Metric:** Add multi-page completeness tracking alongside Any-Page Recall@K.
 - [ ] **Reranker (Top-20 -> Top-K):** Test cross-encoder / LLM reranking as corpus scales from 6 PDFs -> 30–114 `finance` PDFs.
 - [ ] **Table-Footnote & Heading Breadcrumb Binding:** Attach hierarchical heading breadcrumbs and adjacent footnote/unit lines to `TableBlock` chunks, and evaluate row-group splitting with repeated headers for oversized tables.
