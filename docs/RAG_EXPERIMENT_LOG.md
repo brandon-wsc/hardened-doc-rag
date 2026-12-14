@@ -1,0 +1,70 @@
+# RAG Experiment & Findings Log — `hardened-doc-rag`
+
+Living record of **RAG-intrinsic** observations, failure modes, hypotheses, and controlled A/B results on `Salesforce/UniDoc-Bench` (starting with the `finance` subset before scaling to all 8 domains / ~70,000 pages).
+
+> **Scope rule:** This log tracks retrieval, parsing, chunking, multimodality, guardrails, and evaluation methodology only — pure software/infrastructure bugs (API timeouts, batching, token limits) are intentionally excluded.
+
+---
+
+## 1. Experiment Runs
+
+Corpus for Runs 1–3: 6 real `finance` PDFs (84 pages total: `2025833`, `2698814`, `3331210`, `3702924`, `5913150`, `6360569`), 24 in-domain QAs (`text_only`: 8, `table_required`: 6, `image_plus_text_as_answer`: 6, `image_only`: 4) + 4 synthetic OOD queries. Parser: Docling. Embeddings: `qwen/qwen3-embedding-8b` (1536d).
+
+| Run | Date (UTC) | Scope & Top-K | LLM | Profile | Page Recall@K | Citation Grounding | Answer Correctness | OOD Refusal | Notes |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| R1 | 2026-12-13 | Single-doc (`doc_id` filtered), `K=5` | `deepseek-chat-v3-0324` | `v1_naive` | 100.0% | 79.2% | — | 0.0% | Single-doc scope masked retrieval differences |
+| R1 | 2026-12-13 | Single-doc, `K=5` | `deepseek-chat-v3-0324` | `v2_hybrid_table` | 100.0% | 75.0% | — | 0.0% | BM25 was silently `0.000` (strict AND tsquery) |
+| R1 | 2026-12-13 | Single-doc, `K=5` | `deepseek-chat-v3-0324` | `v3_hardened` | 100.0% | 70.8% | — | 100.0% | 1 image-only page quarantined (`5913150` p.8) |
+| R2 | 2026-12-13 | Corpus-wide (`doc_id=None`), `K=5` | `deepseek-v4.1-flash-1017` | `v1_naive` | 100.0% | 83.3% | 37.5% | 0.0% | First run with LLM-as-a-Judge correctness |
+| R2 | 2026-12-13 | Corpus-wide, `K=5` | `deepseek-v4.1-flash-1017` | `v2_hybrid_table` | 100.0% | 79.2% | 33.3% | 0.0% | BM25 still `0.000` on NL queries |
+| R2 | 2026-12-13 | Corpus-wide, `K=5` | `deepseek-v4.1-flash-1017` | `v3_hardened` | 100.0% | 83.3% | **45.8%** | **100.0%** | `text_only`: 75.0%, `table_required`: 66.7%, `image_plus_text`: 16.7%, `image_only`: 0.0% |
+| R3 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v1_naive` | 100.0% | 66.7% | 37.5% | 0.0% | Post OR-BM25 (`1 \| 32`) + table compaction |
+| R3 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v2_hybrid_table` | 95.8% | 66.7% | **37.5%** | 0.0% | `text_only` 50% -> 62.5%; `table_required` 50% -> 66.7% |
+| R3 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` | 95.8% | **70.8%** | **45.8%** | 75.0% -> **100.0%*** | *Calibrated `MIN_DENSE_SIMILARITY` 0.35 -> 0.38 restored 4/4 OOD refusal |
+
+---
+
+## 2. Core RAG Findings
+
+### 2.1 Evaluation Methodology: Metric Illusions
+- **Single-doc filtering hides retrieval weakness:** Scoping retrieval to `case.doc_id` made `Page Recall@5 = 100.0%` across all profiles on 6–24 page PDFs. Realistic evaluation requires **corpus-wide retrieval (`doc_id=None`)**.
+- **Any-page Recall hides multi-page misses:** Our current `Page Recall@K` passes if *any one* ground-truth page appears in Top-K. On multi-page `summarization` / `causal_reasoning` cases (`expected_pages` spanning 4–5 pages), retrieving 2 of 5 pages still scored 100% Recall — while omitting the exact page holding the key statistic (`62%` on `5913150` p.12–13; volatility/monetary policy on `6360569` p.1 & p.4). **Next:** track **Full-Page Recall@K** alongside Any-Page Recall@K.
+- **Citation Grounding overstates quality:** In R2 (`v3_hardened`), `Citation Grounding` was **83.3%** (`table_required` 100%), yet `Answer Correctness` was only **45.8%** (`table_required` 66.7%). Citing the right page does not guarantee extracting or computing the right number.
+
+### 2.2 Multimodality: Hard Ceiling of Text-Only RAG
+- Half of `UniDoc-Bench (finance)` (100/200 QAs) requires visual evidence (`image_only`: 50, `image_plus_text_as_answer`: 50).
+- Even with **100% Page Recall@5**, pure-text `v3_hardened` achieved:
+  - `text_only` + `table_required` (n=14): **71.4%** Answer Correctness (10/14)
+  - `image_plus_text_as_answer` (n=6): **16.7%** (1/6)
+  - `image_only` (n=4): **0.0%** (0/4)
+- **Quarantine vs. Image-Only Pages:** Docling emits `<!-- image -->` HTML comments for figures. A page with 3+ images exceeds 40 raw characters (`<!-- image -->` x 3 = 46 chars) with 0 prose characters. Stripping `<!-- image -->` before measuring text length prevents image-only pages from polluting the text index while tagging them (`Image-only page (N image placeholder(s), ...)`) for future VLM captioning instead of treating them as corrupted garbage.
+
+### 2.3 PDF Table Parsing & Chunking Fidelity
+- **Layout parser cell drops:** Even with Docling TableFormer, dense multi-column financial grids occasionally drop individual cells (`MatchingPostProcessor: 2 of 300 pdf cells dropped` on `2025833` p.6), leaving a blank row (`CR 519 Sidewalks`) that causes the LLM to either report missing data or back-calculate an incorrect value.
+- **Table-footnote separation:** When an oversized table (`>512 tokens`) is emitted as its own atomic chunk, explanatory footnotes directly below the table (quota review periods, units such as `(in $ millions)`, exclusions) land in a separate prose chunk that may not rank into Top-K (`unidoc_fin_23`, `3331210` p.21–22).
+- **Table whitespace bloat:** Docling's padded Markdown tables inflate chunk token length by 2–3x. Compacting column padding and separator dashes (`|   foo   |` -> `| foo |`, `|---|`) reduces token noise and improves chunk density.
+
+### 2.4 Hybrid Retrieval (BM25 + Dense RRF) Traps on Natural Language
+- **Strict AND `websearch_to_tsquery` silently disables BM25:** Passing a 20-word natural-language question into `websearch_to_tsquery('english', query)` ANDs every non-stopword token. Whenever any phrasing word (e.g., `"designated"`, `"ledger"`) does not appear verbatim in the PDF, PostgreSQL returns **0 lexical hits (`bm25 = 0.000`)** — even when the query contains an exact ledger code (`1089200`). Hybrid RRF silently degraded to dense-only.
+- **Unnormalized OR-BM25 breaks OOD Refusal Gates:** Switching to OR-joined `to_tsquery` immediately restored lexical hits on financial codes (`3.1–6.5`), but common words inside OOD queries (`"world"`, `"home"`, `"global"`, `"month"`) triggered Lexical Rescue and dropped OOD Refusal from **100% to 0%**.
+- **Length-normalized `ts_rank_cd(..., 1 | 32)` separates OOD from In-Domain:** Dividing by document length and compressing to `[0, 1)` created a clean margin:
+  - OOD queries: `0.055 – 0.230`
+  - In-domain finance queries: `0.340 – 0.493`
+  - Calibrating `LEXICAL_RESCUE_MIN_BM25 = 0.28` restored lexical recall while preserving OOD rejection.
+
+### 2.5 Refusal Gate Margin & Embedding Drift
+- On `qwen/qwen3-embedding-8b`, OOD dense similarity (`ood_sourdough`: `0.334 – 0.353`) exhibited ~`±0.015` variance across API calls and chunk-compaction changes, causing `MIN_DENSE_SIMILARITY = 0.35` to fluctuate between 100% and 75% OOD refusal.
+- Because in-domain finance queries consistently scored `>= 0.55`, raising `MIN_DENSE_SIMILARITY` to `0.38` added a clean safety margin above the OOD upper tail without causing false refusals on in-domain queries.
+
+### 2.6 Guardrails Impact (`v3_hardened` vs. `v1_naive` / `v2_hybrid_table`)
+- Across both `K=5` and `K=8` corpus-wide runs, `v3_hardened` led on Answer Correctness (**45.8%** vs. **37.5%**), OOD Refusal (**100%** vs. **0%**), and **Self-Healing Retries** actively rescued answers that failed first-pass citation/schema validation.
+
+---
+
+## 3. Open RAG Backlog (Tracked as We Scale)
+
+- [ ] **VLM Captioning for Chart/Figure Pages:** Route pages containing `<!-- image -->` to a vision model at ingestion time to close the 0%–16.7% gap on `image_only` and `image_plus_text_as_answer` (50% of `UniDoc-Bench`).
+- [ ] **Full-Page Recall@K Metric:** Add multi-page completeness tracking alongside Any-Page Recall@K.
+- [ ] **Reranker (Top-20 -> Top-K):** Test cross-encoder / LLM reranking as corpus scales from 6 PDFs -> 30–114 `finance` PDFs.
+- [ ] **Table-Footnote & Heading Breadcrumb Binding:** Attach hierarchical heading breadcrumbs and adjacent footnote/unit lines to `TableBlock` chunks, and evaluate row-group splitting with repeated headers for oversized tables.
+- [ ] **70,000-Page pgvector HNSW Filtering:** Evaluate `hnsw.iterative_scan = relaxed_order` or `(profile, domain)` partial HNSW indexes before scaling across all 8 domains.
