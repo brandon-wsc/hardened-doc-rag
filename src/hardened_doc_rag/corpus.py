@@ -817,6 +817,14 @@ class _DoclingWithFallbackExtractor:
         return pages
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically persist a JSON payload to disk via temp file + rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.stem}.{os.getpid()}.{uuid4().hex}.tmp"
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(path)
+
+
 class DiskCachedPdfExtractor:
     """Content-addressed disk cache (`<sha256>.json`) wrapping a `PdfExtractor`.
 
@@ -862,7 +870,6 @@ class DiskCachedPdfExtractor:
         file_sha256: Sha256Hex,
         pages: Sequence[ExtractedRawPage],
     ) -> None:
-        self._cache_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
             "doc_id": str(doc_id),
@@ -876,9 +883,7 @@ class DiskCachedPdfExtractor:
                 for p in pages
             ],
         }
-        tmp_path = self._cache_dir / f".{file_sha256}.{os.getpid()}.{uuid4().hex}.tmp"
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp_path.replace(path)
+        _write_json_atomic(path, payload)
 
     async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
         file_sha = compute_sha256(source.raw_bytes)
@@ -930,23 +935,19 @@ class DiskCachedVisualDescriber:
         return None
 
     def _write_cached(self, path: Path, *, image_sha: Sha256Hex, description: str) -> None:
-        self._vlm_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
             "model_id": self._inner.model_id,
             "image_sha256": str(image_sha),
             "description": description,
         }
-        tmp_path = self._vlm_dir / f".{image_sha}.{os.getpid()}.{uuid4().hex}.tmp"
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp_path.replace(path)
+        _write_json_atomic(path, payload)
 
     async def describe_page(
         self,
         *,
         image_png: bytes,
         page_number: int,
-        existing_markdown: str,
     ) -> str:
         image_sha = compute_sha256(image_png)
         cache_path = self._cache_path(image_sha)
@@ -956,7 +957,6 @@ class DiskCachedVisualDescriber:
         description = await self._inner.describe_page(
             image_png=image_png,
             page_number=page_number,
-            existing_markdown=existing_markdown,
         )
         if description.strip():
             self._write_cached(cache_path, image_sha=image_sha, description=description)
@@ -1210,7 +1210,6 @@ class Corpus:
                     description = await describer.describe_page(
                         image_png=png_bytes,
                         page_number=raw.page_number,
-                        existing_markdown=raw.markdown,
                     )
                 except Exception:
                     return

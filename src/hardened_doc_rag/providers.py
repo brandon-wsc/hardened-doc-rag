@@ -234,10 +234,8 @@ class OpenAIVisionDescriber:
         *,
         image_png: bytes,
         page_number: int,
-        existing_markdown: str,
     ) -> str:
         """Describe charts/figures on a rendered PDF page PNG, or return 'NO_VISUAL_DATA'."""
-        _ = existing_markdown
         b64 = base64.b64encode(image_png).decode("ascii")
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": _VLM_SYSTEM_PROMPT},

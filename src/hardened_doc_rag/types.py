@@ -223,9 +223,9 @@ class ScoredChunk:
 class RelevanceThresholds:
     """Calibrated absolute floor used by the deterministic refusal gate."""
 
-    min_dense_similarity: float = 0.35
+    min_dense_similarity: float = 0.38
     lexical_rescue_dense_floor: float = 0.22
-    lexical_rescue_min_bm25: float = 0.15
+    lexical_rescue_min_bm25: float = 0.28
 
     def passes(self, max_dense_similarity: float, max_bm25_score: float) -> bool:
         passes_dense = max_dense_similarity >= self.min_dense_similarity
@@ -460,7 +460,6 @@ class PageVisualDescriber(Protocol):
         *,
         image_png: bytes,
         page_number: int,
-        existing_markdown: str,
     ) -> str:
         """Return structured Markdown for charts/figures on the page, or 'NO_VISUAL_DATA'."""
         ...

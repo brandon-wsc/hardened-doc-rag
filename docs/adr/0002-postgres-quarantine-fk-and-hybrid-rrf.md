@@ -16,7 +16,7 @@ Ingestion must guarantee that corrupted, empty, unparseable, or duplicate PDF pa
    - `document_chunks` carries a generated column `staging_status TEXT NOT NULL GENERATED ALWAYS AS ('INDEXED') STORED` and composite foreign key `fk_chunks_indexed_staging` referencing `doc_staging(staging_id, status) ON DELETE CASCADE`.
    - Any attempt to insert a chunk for a `QUARANTINED` (or non-`INDEXED`) staging row fails with PostgreSQL `SQLSTATE 23503` (`ForeignKeyViolation`).
 3. Do not place a global `UNIQUE (profile, file_sha256, page_number)` constraint on `doc_staging`; identical bytes uploaded under a new `doc_id` must route cleanly to `QUARANTINED` with reason `EXACT_DUPLICATE` instead of raising `UniqueViolation`.
-4. Execute hybrid retrieval (dense cosine similarity + `websearch_to_tsquery` `ts_rank_cd` + Reciprocal Rank Fusion) in a single SQL CTE with strict metadata filtering (`profile`, `domain`, optional `doc_id`, `has_table`).
+4. Execute hybrid retrieval (dense cosine similarity + OR-joined `to_tsquery('english', ...)` with length-normalized `ts_rank_cd(..., 1 | 32)` + Reciprocal Rank Fusion) in a single SQL CTE with strict metadata filtering (`profile`, `domain`, optional `doc_id`, `has_table`).
 5. Use local Docker (`pgvector/pgvector:pg16`) for development/CI and Neon for production deployment (scale-to-zero without 7-day auto-pause) using standard SQL with no vendor lock-in.
 
 ## Consequences

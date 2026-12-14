@@ -319,9 +319,8 @@ class _FakeVisualDescriber:
         *,
         image_png: bytes,
         page_number: int,
-        existing_markdown: str,
     ) -> str:
-        _ = (image_png, page_number, existing_markdown)
+        _ = (image_png, page_number)
         self.calls += 1
         return self._response
 
@@ -379,8 +378,8 @@ class TestVlmVisualEnrichment:
         inner_a = _FakeVisualDescriber(model_id="nvidia/nemotron:free", response="| A | 1 |")
         cached_a = DiskCachedVisualDescriber(tmp_path, inner_a)
 
-        first = await cached_a.describe_page(image_png=img, page_number=6, existing_markdown="")
-        second = await cached_a.describe_page(image_png=img, page_number=6, existing_markdown="")
+        first = await cached_a.describe_page(image_png=img, page_number=6)
+        second = await cached_a.describe_page(image_png=img, page_number=6)
         assert first == "| A | 1 |"
         assert second == "| A | 1 |"
         assert inner_a.calls == 1
@@ -388,13 +387,13 @@ class TestVlmVisualEnrichment:
         # Different VLM model must not reuse the previous model's cache entry
         inner_b = _FakeVisualDescriber(model_id="qwen/qwen4-35b-a3b", response="| B | 2 |")
         cached_b = DiskCachedVisualDescriber(tmp_path, inner_b)
-        other = await cached_b.describe_page(image_png=img, page_number=6, existing_markdown="")
+        other = await cached_b.describe_page(image_png=img, page_number=6)
         assert other == "| B | 2 |"
         assert inner_b.calls == 1
 
         # Empty response must not be persisted to disk
         inner_empty = _FakeVisualDescriber(model_id="empty/model", response="   ")
         cached_empty = DiskCachedVisualDescriber(tmp_path, inner_empty)
-        await cached_empty.describe_page(image_png=img, page_number=6, existing_markdown="")
-        await cached_empty.describe_page(image_png=img, page_number=6, existing_markdown="")
+        await cached_empty.describe_page(image_png=img, page_number=6)
+        await cached_empty.describe_page(image_png=img, page_number=6)
         assert inner_empty.calls == 2

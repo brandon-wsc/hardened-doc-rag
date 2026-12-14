@@ -61,7 +61,7 @@ Corpus for Runs 1–4: 6 real `finance` PDFs (84 pages total: `2025833`, `269881
 - Because in-domain finance queries consistently scored `>= 0.55`, raising `MIN_DENSE_SIMILARITY` to `0.38` added a clean safety margin above the OOD upper tail without causing false refusals on in-domain queries.
 
 ### 2.6 Guardrails Impact (`v3_hardened` vs. `v1_naive` / `v2_hybrid_table`)
-- Across both `K=5` and `K=8` corpus-wide runs, `v3_hardened` led on Answer Correctness (**45.8%** vs. **37.5%**), OOD Refusal (**100%** vs. **0%**), and **Self-Healing Retries** actively rescued answers that failed first-pass citation/schema validation.
+- Across R2–R4 corpus-wide runs, `v3_hardened` consistently led on Answer Correctness (**45.8%** text-only -> **66.7%** with VLM vs. **45.8%** / **33.3%** on `v1_naive` / `v2_hybrid_table` in R4), Citation Grounding (**95.8%** in R4), OOD Refusal (**100%** vs. **0%**), and **Self-Healing Retries** actively rescued answers that failed first-pass citation/schema validation (**0** failed validations in R4).
 
 ---
 
