@@ -5,10 +5,12 @@ Zero OpenAI SDK wire types escape this module.
 
 from __future__ import annotations
 
+import asyncio
+import base64
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.types import (
@@ -20,7 +22,23 @@ from hardened_doc_rag.types import (
     Vector,
 )
 
-__all__ = ["OpenAIModelProvider", "make_provider"]
+__all__ = [
+    "OpenAIModelProvider",
+    "OpenAIVisionDescriber",
+    "make_provider",
+    "make_visual_describer",
+]
+
+_VLM_SYSTEM_PROMPT = (
+    "You extract visual data from PDF pages for a financial and technical RAG index. "
+    "Extract all charts, graphs, plots, diagrams, infographics, and embedded visual tables "
+    "as concise, structured Markdown. Format numeric series (bar, line, grouped, or pie charts) "
+    "as Markdown pipe tables with clear headers, figure/chart titles, axis labels/units, "
+    "legend entries, exact data point values or percentages, and key callouts. "
+    "Do not transcribe ordinary body paragraphs already in the page text. "
+    "If the page contains only decorative logos, headers, footers, or blank space with no "
+    "informational chart, figure, or visual data, reply with exactly: NO_VISUAL_DATA"
+)
 
 
 class OpenAIModelProvider:
@@ -37,6 +55,8 @@ class OpenAIModelProvider:
         embedding_api_key: str | None = None,
         embedding_base_url: str | None = None,
         embed_batch_size: int = 64,
+        timeout_seconds: float = 60.0,
+        max_tokens: int = 8192,
     ) -> None:
         if not api_key:
             raise ValueError("OPENAI_API_KEY must be set")
@@ -44,14 +64,23 @@ class OpenAIModelProvider:
         self._embedding_model = embedding_model
         self._dimensions = dimensions
         self._embed_batch_size = embed_batch_size
+        self._max_tokens = max_tokens
 
-        self._chat_client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self._chat_client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout_seconds,
+        )
         emb_key = embedding_api_key or api_key
         emb_url = embedding_base_url or base_url
         if emb_key == api_key and emb_url == base_url:
             self._embed_client = self._chat_client
         else:
-            self._embed_client = AsyncOpenAI(api_key=emb_key, base_url=emb_url)
+            self._embed_client = AsyncOpenAI(
+                api_key=emb_key,
+                base_url=emb_url,
+                timeout=timeout_seconds,
+            )
 
     @property
     def dimensions(self) -> int:
@@ -104,6 +133,7 @@ class OpenAIModelProvider:
             messages=wire_messages,  # type: ignore[arg-type]
             response_format=response_format,  # type: ignore[arg-type]
             temperature=0.0,
+            max_tokens=self._max_tokens,
             stream=True,
             stream_options={"include_usage": True},
         )
@@ -164,4 +194,95 @@ def make_provider(settings: AppSettings) -> OpenAIModelProvider:
         dimensions=settings.embedding_dimensions,
         embedding_api_key=settings.resolved_embedding_api_key,
         embedding_base_url=settings.resolved_embedding_base_url,
+    )
+
+
+class OpenAIVisionDescriber:
+    """Narrow PageVisualDescriber backed by openai.AsyncOpenAI multimodal chat completions."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        vlm_model: str,
+        timeout_seconds: float = 60.0,
+        max_tokens: int = 2048,
+        max_retries: int = 4,
+        retry_base_seconds: float = 2.0,
+    ) -> None:
+        if not api_key:
+            raise ValueError("VLM API key (VLM_API_KEY or OPENAI_API_KEY) must be set")
+        if not vlm_model:
+            raise ValueError("VLM_MODEL must be non-empty")
+        self._vlm_model = vlm_model
+        self._max_tokens = max_tokens
+        self._max_retries = max(0, max_retries)
+        self._retry_base_seconds = retry_base_seconds
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout_seconds,
+        )
+
+    @property
+    def model_id(self) -> str:
+        return self._vlm_model
+
+    async def describe_page(
+        self,
+        *,
+        image_png: bytes,
+        page_number: int,
+    ) -> str:
+        """Describe charts/figures on a rendered PDF page PNG, or return 'NO_VISUAL_DATA'."""
+        b64 = base64.b64encode(image_png).decode("ascii")
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _VLM_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Extract all visual chart and figure data from page {page_number}.",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{b64}"},
+                    },
+                ],
+            },
+        ]
+
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                resp = await self._client.chat.completions.create(
+                    model=self._vlm_model,
+                    temperature=0.0,
+                    max_tokens=self._max_tokens,
+                    extra_body={"reasoning": {"effort": "none"}},
+                    messages=messages,  # type: ignore[arg-type]
+                )
+                if not resp.choices:
+                    return ""
+                return (resp.choices[0].message.content or "").strip()
+            except (RateLimitError, APITimeoutError, APIConnectionError) as exc:
+                last_exc = exc
+                if attempt >= self._max_retries:
+                    raise
+                await asyncio.sleep(self._retry_base_seconds * (2**attempt))
+        if last_exc is not None:
+            raise last_exc
+        return ""
+
+
+def make_visual_describer(settings: AppSettings) -> OpenAIVisionDescriber | None:
+    """Build an OpenAIVisionDescriber when VLM_MODEL and an API key are configured."""
+    if not settings.vlm_model or not settings.resolved_vlm_api_key:
+        return None
+    return OpenAIVisionDescriber(
+        api_key=settings.resolved_vlm_api_key,
+        base_url=settings.resolved_vlm_base_url,
+        vlm_model=settings.vlm_model,
     )

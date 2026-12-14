@@ -14,9 +14,9 @@ Splitting ingestion and retrieval across loose procedural scripts (`01_fetch`, `
    - `Corpus` (`corpus.py`): PDF extraction orchestration, deterministic quarantine rules, table-preserving Markdown chunking, MinHash LSH deduplication, transactional Postgres staging/indexing, single-CTE hybrid retrieval (`_HYBRID_SQL`), and deterministic refusal gating (`evaluate_refusal_gate`).
    - `QueryEngine` (`query_engine.py`): orchestrates `Corpus.retrieve(...)`, short-circuits `RefusedRetrieval` before generation, runs strict JSON Schema streaming, verifies citations, and executes bounded self-healing retries.
    - `AccessGate` (`access.py`): Magic Link HMAC token/cookie signing, per-session sliding-window rate limits, and global daily turn budget.
-   - `ModelProvider` (`providers.py`): narrow protocol isolating external OpenAI/OpenRouter embedding and structured streaming calls.
+   - `ModelProvider` & `PageVisualDescriber` (`providers.py`): narrow protocols isolating external OpenAI/OpenRouter embedding, structured streaming, and VLM chart/figure extraction calls.
 2. Keep all four core modules plus `types.py` and `config.py` free of web/UI frameworks (`fastapi`, `starlette`, `chainlit`, `uvicorn`), enforced by `scripts/check-boundaries.py`.
-3. Represent benchmark configurations declaratively via `PROFILES` (`v1_naive`, `v2_hybrid_table`, `v3_hardened`) in `types.py` so ingestion, retrieval, and evaluation share one source of truth.
+3. Represent benchmark configurations declaratively via `PROFILES` (`v1_naive`, `v2_hybrid_table`, `v3_hardened`) in `types.py` (including `enable_vlm_captioning` for `v3_hardened`) so ingestion, retrieval, and evaluation share one source of truth.
 
 ## Consequences
 

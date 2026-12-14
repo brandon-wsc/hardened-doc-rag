@@ -15,12 +15,13 @@ from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
     EvalCase,
+    ModelProviderAnswerJudge,
     load_eval_cases_from_jsonl,
     load_unidoc_bench_finance,
     render_comparison_markdown,
     run_ab_benchmark,
 )
-from hardened_doc_rag.providers import make_provider
+from hardened_doc_rag.providers import make_provider, make_visual_describer
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
 from hardened_doc_rag.web import create_app_from_env
@@ -39,7 +40,11 @@ def load_pdf_sources(path: pathlib.Path, *, domain: str) -> list[PdfSource]:
     if not path.exists():
         raise FileNotFoundError(f"Path does not exist: {path}")
 
-    pdf_files = [path] if path.is_file() else sorted(path.glob("*.pdf"))
+    pdf_files = (
+        [path]
+        if path.is_file()
+        else sorted(p for p in path.glob("*.pdf") if not p.name.startswith("."))
+    )
     if not pdf_files:
         raise ValueError(f"No PDF files found at: {path}")
 
@@ -62,15 +67,23 @@ async def _run_ingest(
     *,
     profile: ProfileName,
     force: bool,
+    parse_cache_dir: pathlib.Path | None,
+    enable_vlm: bool,
     settings: AppSettings,
 ) -> dict[str, Any]:
     provider = make_provider(settings)
+    visual_describer = make_visual_describer(settings) if enable_vlm else None
+    resolved_cache_dir = parse_cache_dir or (
+        pathlib.Path(settings.parse_cache_dir) if settings.parse_cache_dir else None
+    )
     async with AsyncConnectionPool(conninfo=settings.database_url, open=False) as pool:
         corpus = Corpus(
             pool,
             provider,
             profile=PROFILES[profile],
             thresholds=settings.relevance_thresholds,
+            parse_cache_dir=resolved_cache_dir,
+            visual_describer=visual_describer,
         )
         await corpus.ensure_ready()
         report = await corpus.ingest(sources, force_reingest=force)
@@ -105,6 +118,20 @@ def ingest(
     force: Annotated[
         bool, typer.Option("--force", help="Force re-ingestion even if content hash matches.")
     ] = False,
+    parse_cache_dir: Annotated[
+        pathlib.Path | None,
+        typer.Option(
+            "--parse-cache-dir",
+            help="Optional directory to cache extracted PDF page Markdown by file SHA-256.",
+        ),
+    ] = None,
+    vlm: Annotated[
+        bool,
+        typer.Option(
+            "--vlm/--no-vlm",
+            help="Use configured VLM_MODEL to describe chart/figure pages (V3_HARDENED only).",
+        ),
+    ] = True,
 ) -> None:
     """Parse, quarantine, chunk, dedup, embed, and index PDFs into PostgreSQL."""
     try:
@@ -114,7 +141,14 @@ def ingest(
         raise typer.Exit(code=1) from exc
 
     summary = asyncio.run(
-        _run_ingest(sources, profile=profile, force=force, settings=AppSettings())
+        _run_ingest(
+            sources,
+            profile=profile,
+            force=force,
+            parse_cache_dir=parse_cache_dir,
+            enable_vlm=vlm,
+            settings=AppSettings(),
+        )
     )
     typer.echo(json.dumps(summary, indent=2))
 
@@ -137,9 +171,13 @@ async def _run_eval(
     profiles: list[ProfileName],
     dataset_name: str,
     top_k: int,
+    corpus_wide: bool,
+    concurrency: int,
+    use_judge: bool,
     settings: AppSettings,
 ) -> str:
     provider = make_provider(settings)
+    judge = ModelProviderAnswerJudge(provider) if use_judge else None
     async with AsyncConnectionPool(conninfo=settings.database_url, open=False) as pool:
         engines: dict[ProfileName, QueryEngine] = {}
         schema_ready = False
@@ -159,6 +197,9 @@ async def _run_eval(
             engines,
             dataset_name=dataset_name,
             top_k=top_k,
+            corpus_wide=corpus_wide,
+            concurrency=concurrency,
+            judge=judge,
         )
     return render_comparison_markdown(comparison)
 
@@ -185,6 +226,31 @@ def eval_cmd(
     limit: Annotated[
         int, typer.Option("--limit", min=1, help="Maximum in-domain cases to evaluate.")
     ] = 25,
+    doc_ids: Annotated[
+        str | None,
+        typer.Option(
+            "--doc-ids",
+            help="Optional comma-separated doc_ids to filter UniDoc-Bench cases.",
+        ),
+    ] = None,
+    corpus_wide: Annotated[
+        bool,
+        typer.Option(
+            "--corpus-wide/--single-doc",
+            help="Search across all indexed documents in domain (default) vs filter by case doc_id.",
+        ),
+    ] = True,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", min=1, max=32, help="Max concurrent eval queries per profile."),
+    ] = 5,
+    judge: Annotated[
+        bool,
+        typer.Option(
+            "--judge/--no-judge",
+            help="Grade answer correctness against reference_answer via LLM-as-a-Judge.",
+        ),
+    ] = True,
     output: Annotated[
         pathlib.Path | None,
         typer.Option("--output", help="Optional Markdown file path to write results."),
@@ -194,7 +260,12 @@ def eval_cmd(
     try:
         parsed_profiles = parse_profile_list(profiles)
         if dataset == "unidoc-finance":
-            cases = load_unidoc_bench_finance(limit=limit)
+            doc_id_filter = (
+                {part.strip() for part in doc_ids.split(",") if part.strip()}
+                if doc_ids
+                else None
+            )
+            cases = load_unidoc_bench_finance(limit=limit, doc_ids=doc_id_filter)
             dataset_name = "Salesforce/UniDoc-Bench (finance)"
         else:
             ds_path = pathlib.Path(dataset)
@@ -206,6 +277,9 @@ def eval_cmd(
                 profiles=parsed_profiles,
                 dataset_name=dataset_name,
                 top_k=top_k,
+                corpus_wide=corpus_wide,
+                concurrency=concurrency,
+                use_judge=judge,
                 settings=AppSettings(),
             )
         )

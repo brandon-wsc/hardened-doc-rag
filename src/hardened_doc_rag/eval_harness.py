@@ -7,22 +7,29 @@ Out-of-Domain Refusal Rate, Latency (p50/p95), and Self-Healing Retries.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import math
 import pathlib
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict
 
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
     AnsweredOutcome,
+    ChatMessage,
     DocId,
     DomainId,
     FailedOutcome,
+    ModelCompletionDone,
+    ModelProvider,
     ProfileName,
     QueryOutcome,
     QueryRequest,
@@ -32,9 +39,12 @@ from hardened_doc_rag.types import (
 
 __all__ = [
     "SYNTHETIC_OOD_CASES",
+    "AnswerJudge",
     "BenchmarkComparison",
     "CaseEvalResult",
     "EvalCase",
+    "JudgeVerdict",
+    "ModelProviderAnswerJudge",
     "ProfileEvalMetrics",
     "evaluate_profile",
     "load_eval_cases_from_jsonl",
@@ -43,6 +53,70 @@ __all__ = [
     "render_comparison_markdown",
     "run_ab_benchmark",
 ]
+
+
+class JudgeVerdict(BaseModel):
+    """Structured LLM-as-a-Judge verdict for answer correctness against reference_answer."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    correct: bool
+    rationale: str
+
+
+class AnswerJudge(Protocol):
+    async def grade(
+        self,
+        *,
+        query: str,
+        reference_answer: str,
+        candidate_answer: str,
+    ) -> JudgeVerdict: ...
+
+
+_JUDGE_SYSTEM_PROMPT = (
+    "You are a strict financial QA evaluator. Compare the candidate answer against the "
+    "reference answer for the given question. Mark `correct: true` ONLY if the candidate "
+    "answer conveys the same core factual and numerical conclusion as the reference answer "
+    "(minor rounding or equivalent wording is acceptable). Mark `correct: false` if key "
+    "numbers, directions, entities, or claims disagree or are missing. Keep `rationale` "
+    "concise (one sentence)."
+)
+
+
+class ModelProviderAnswerJudge:
+    """Native ModelProvider-backed LLM judge using strict JSON Schema output."""
+
+    def __init__(self, provider: ModelProvider) -> None:
+        self._provider = provider
+        self._schema = JudgeVerdict.model_json_schema()
+
+    async def grade(
+        self,
+        *,
+        query: str,
+        reference_answer: str,
+        candidate_answer: str,
+    ) -> JudgeVerdict:
+        messages = [
+            ChatMessage(role="system", content=_JUDGE_SYSTEM_PROMPT),
+            ChatMessage(
+                role="user",
+                content=(
+                    f"Question:\n{query}\n\n"
+                    f"Reference Answer:\n{reference_answer}\n\n"
+                    f"Candidate Answer:\n{candidate_answer}"
+                ),
+            ),
+        ]
+        raw_json = ""
+        try:
+            async for event in self._provider.stream_structured(messages, json_schema=self._schema):
+                if isinstance(event, ModelCompletionDone):
+                    raw_json = event.raw_json
+            return JudgeVerdict.model_validate_json(raw_json)
+        except Exception as exc:
+            return JudgeVerdict(correct=False, rationale=f"judge_error: {type(exc).__name__}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +129,8 @@ class EvalCase:
     doc_id: DocId | None = None
     expected_pages: tuple[tuple[str, int], ...] = ()
     reference_answer: str = ""
+    answer_type: str = ""
+    question_type: str = ""
     is_out_of_domain: bool = False
 
 
@@ -70,6 +146,7 @@ class CaseEvalResult:
     refused_correctly: bool
     attempts_used: int
     latency_ms: float
+    answer_correct: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +164,7 @@ class ProfileEvalMetrics:
     p50_latency_ms: float
     p95_latency_ms: float
     results: tuple[CaseEvalResult, ...] = ()
+    answer_correctness_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +175,7 @@ class BenchmarkComparison:
     top_k: int
     generated_at_utc: str
     profiles: tuple[ProfileEvalMetrics, ...]
+    corpus_wide: bool = False
 
 
 SYNTHETIC_OOD_CASES: tuple[EvalCase, ...] = (
@@ -130,6 +209,23 @@ def percentile(values: Sequence[float], pct: float) -> float:
     ordered = sorted(values)
     rank = max(1, math.ceil((pct / 100.0) * len(ordered)))
     return float(ordered[min(rank - 1, len(ordered) - 1)])
+
+
+_GT_IMAGE_PAGE_RE = re.compile(r"(?:^|/)([^/]+)_page_(\d+)\.[^/.]+$")
+
+
+def _parse_gt_image_paths(raw_paths: Any) -> tuple[tuple[str, int], ...]:
+    """Extract `(doc_id, page_number)` pairs from UniDoc-Bench `gt_image_paths`."""
+    if not isinstance(raw_paths, (list, tuple)):
+        return ()
+    pairs: list[tuple[str, int]] = []
+    for item in raw_paths:
+        if not isinstance(item, str):
+            continue
+        match = _GT_IMAGE_PAGE_RE.search(item.strip())
+        if match:
+            pairs.append((match.group(1), int(match.group(2))))
+    return tuple(dict.fromkeys(pairs))
 
 
 def _parse_expected_pages(raw_pages: Any, default_doc_id: str | None) -> tuple[tuple[str, int], ...]:
@@ -192,6 +288,7 @@ def load_unidoc_bench_finance(
     *,
     limit: int = 25,
     include_synthetic_ood: bool = True,
+    doc_ids: Collection[str] | None = None,
 ) -> list[EvalCase]:
     """Load the finance subset from HuggingFace `Salesforce/UniDoc-Bench`."""
     try:
@@ -202,7 +299,12 @@ def load_unidoc_bench_finance(
             "Install optional extra via `uv sync --extra eval`."
         ) from exc
 
-    ds = datasets_mod.load_dataset("Salesforce/UniDoc-Bench", "finance", split="test")
+    ds = datasets_mod.load_dataset(
+        "Salesforce/UniDoc-Bench",
+        data_files={"finance": "data/finance-00000-of-00001.parquet"},
+        split="finance",
+    )
+    allowed_docs = set(doc_ids) if doc_ids is not None else None
     cases: list[EvalCase] = []
     for idx, row in enumerate(ds):
         if len(cases) >= limit:
@@ -210,19 +312,35 @@ def load_unidoc_bench_finance(
         raw_query = row.get("question") or row.get("query")
         if not isinstance(raw_query, str) or not raw_query.strip():
             continue
+
+        expected_pages = _parse_gt_image_paths(row.get("gt_image_paths"))
         raw_doc = row.get("doc_id") or row.get("document_id") or row.get("pdf_name")
         doc_str = str(raw_doc) if raw_doc else None
-        raw_pages = row.get("evidence_pages") or row.get("page_numbers") or []
-        if isinstance(raw_pages, int) and not isinstance(raw_pages, bool):
-            raw_pages = [raw_pages]
+        if not expected_pages:
+            raw_pages = row.get("evidence_pages") or row.get("page_numbers") or []
+            if isinstance(raw_pages, int) and not isinstance(raw_pages, bool):
+                raw_pages = [raw_pages]
+            expected_pages = _parse_expected_pages(raw_pages, doc_str)
+
+        unique_docs = {doc for doc, _ in expected_pages}
+        if doc_str is None and len(unique_docs) == 1:
+            doc_str = next(iter(unique_docs))
+
+        if allowed_docs is not None and (
+            not unique_docs or not unique_docs.issubset(allowed_docs)
+        ):
+            continue
+
         cases.append(
             EvalCase(
                 case_id=str(row.get("id", f"unidoc_fin_{idx}")),
                 query=raw_query.strip(),
-                domain=DomainId("finance"),
+                domain=DomainId(str(row.get("domain") or "finance")),
                 doc_id=DocId(doc_str) if doc_str else None,
-                expected_pages=_parse_expected_pages(raw_pages, doc_str),
+                expected_pages=expected_pages,
                 reference_answer=str(row.get("answer") or ""),
+                answer_type=str(row.get("answer_type") or ""),
+                question_type=str(row.get("question_type") or ""),
                 is_out_of_domain=False,
             )
         )
@@ -232,7 +350,13 @@ def load_unidoc_bench_finance(
     return cases
 
 
-def _score_case(case: EvalCase, outcome: QueryOutcome, elapsed_ms: float) -> CaseEvalResult:
+def _score_case(
+    case: EvalCase,
+    outcome: QueryOutcome,
+    elapsed_ms: float,
+    *,
+    answer_correct: bool | None = None,
+) -> CaseEvalResult:
     retrieved_pages = {(str(c.doc_id), c.page_number) for c in outcome.trace.chunks}
     expected = set(case.expected_pages)
 
@@ -249,6 +373,7 @@ def _score_case(case: EvalCase, outcome: QueryOutcome, elapsed_ms: float) -> Cas
             refused_correctly=False,
             attempts_used=outcome.attempts_used,
             latency_ms=elapsed_ms,
+            answer_correct=answer_correct,
         )
 
     if isinstance(outcome, RefusedOutcome):
@@ -261,6 +386,7 @@ def _score_case(case: EvalCase, outcome: QueryOutcome, elapsed_ms: float) -> Cas
             refused_correctly=case.is_out_of_domain,
             attempts_used=0,
             latency_ms=elapsed_ms,
+            answer_correct=answer_correct,
         )
 
     if isinstance(outcome, FailedOutcome):
@@ -273,9 +399,27 @@ def _score_case(case: EvalCase, outcome: QueryOutcome, elapsed_ms: float) -> Cas
             refused_correctly=False,
             attempts_used=outcome.attempts_used,
             latency_ms=elapsed_ms,
+            answer_correct=answer_correct,
         )
 
     raise TypeError(f"Unsupported QueryOutcome type: {type(outcome).__name__}")
+
+
+async def _grade_outcome(
+    case: EvalCase,
+    outcome: QueryOutcome,
+    judge: AnswerJudge | None,
+) -> bool | None:
+    if judge is None or case.is_out_of_domain or not case.reference_answer.strip():
+        return None
+    if isinstance(outcome, AnsweredOutcome):
+        verdict = await judge.grade(
+            query=case.query,
+            reference_answer=case.reference_answer,
+            candidate_answer=outcome.answer.answer,
+        )
+        return verdict.correct
+    return False
 
 
 async def evaluate_profile(
@@ -284,29 +428,49 @@ async def evaluate_profile(
     cases: Sequence[EvalCase],
     *,
     top_k: int = 5,
+    corpus_wide: bool = False,
+    concurrency: int = 5,
+    judge: AnswerJudge | None = None,
 ) -> ProfileEvalMetrics:
-    """Run all evaluation cases against one QueryEngine profile and aggregate metrics."""
-    results: list[CaseEvalResult] = []
-    for case in cases:
+    """Run all evaluation cases against one QueryEngine profile and aggregate metrics.
+
+    When `corpus_wide=True`, retrieval searches across all indexed documents in the
+    case's domain (`doc_id=None`) rather than scoping to `case.doc_id`.
+    """
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
+
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _run_case(case: EvalCase) -> CaseEvalResult:
+        filter_doc_id = None if corpus_wide else case.doc_id
         req = QueryRequest(
             query=case.query,
-            filters=SearchFilter(domain=case.domain, doc_id=case.doc_id),
+            filters=SearchFilter(domain=case.domain, doc_id=filter_doc_id),
             top_k=top_k,
         )
-        started = perf_counter()
-        outcome = await engine.ask(req).collect()
-        elapsed_ms = (perf_counter() - started) * 1000.0
-        results.append(_score_case(case, outcome, elapsed_ms))
+        async with sem:
+            started = perf_counter()
+            outcome = await engine.ask(req).collect()
+            elapsed_ms = (perf_counter() - started) * 1000.0
+            correct = await _grade_outcome(case, outcome, judge)
+        return _score_case(case, outcome, elapsed_ms, answer_correct=correct)
+
+    results = list(await asyncio.gather(*(_run_case(case) for case in cases)))
 
     in_domain = [r for r in results if not r.is_out_of_domain]
     ood = [r for r in results if r.is_out_of_domain]
     latencies = [r.latency_ms for r in results]
+    judged = [r for r in in_domain if r.answer_correct is not None]
 
     page_recall = (
         sum(1 for r in in_domain if r.page_recalled) / len(in_domain) if in_domain else 0.0
     )
     citation_grounding = (
         sum(1 for r in in_domain if r.citation_grounded) / len(in_domain) if in_domain else 0.0
+    )
+    answer_correctness = (
+        sum(1 for r in judged if r.answer_correct) / len(judged) if judged else None
     )
     ood_refusal = sum(1 for r in ood if r.refused_correctly) / len(ood) if ood else 0.0
     failed_count = sum(1 for r in results if r.outcome_kind == "failed")
@@ -324,6 +488,7 @@ async def evaluate_profile(
         p50_latency_ms=percentile(latencies, 50.0),
         p95_latency_ms=percentile(latencies, 95.0),
         results=tuple(results),
+        answer_correctness_rate=answer_correctness,
     )
 
 
@@ -333,36 +498,69 @@ async def run_ab_benchmark(
     *,
     dataset_name: str = "unidoc-bench-finance",
     top_k: int = 5,
+    corpus_wide: bool = False,
+    concurrency: int = 5,
+    judge: AnswerJudge | None = None,
 ) -> BenchmarkComparison:
     """Run reproducible A/B evaluation across all provided profiles in order."""
     metrics: list[ProfileEvalMetrics] = []
     for profile, engine in engines_by_profile.items():
-        metrics.append(await evaluate_profile(profile, engine, cases, top_k=top_k))
+        metrics.append(
+            await evaluate_profile(
+                profile,
+                engine,
+                cases,
+                top_k=top_k,
+                corpus_wide=corpus_wide,
+                concurrency=concurrency,
+                judge=judge,
+            )
+        )
     return BenchmarkComparison(
         dataset_name=dataset_name,
         top_k=top_k,
         generated_at_utc=datetime.now(UTC).isoformat(),
         profiles=tuple(metrics),
+        corpus_wide=corpus_wide,
     )
 
 
 def render_comparison_markdown(comparison: BenchmarkComparison) -> str:
     """Render a clean Markdown A/B benchmark table suitable for `eval/results_comparison.md`."""
+    scope_label = "corpus-wide (all docs in domain)" if comparison.corpus_wide else "single-doc (filtered by doc_id)"
+    has_correctness = any(m.answer_correctness_rate is not None for m in comparison.profiles)
+    header = (
+        "| Profile | In-Domain | OOD | Page Recall@K | Citation Grounding | Answer Correctness | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |"
+        if has_correctness
+        else "| Profile | In-Domain | OOD | Page Recall@K | Citation Grounding | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |"
+    )
+    divider = (
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        if has_correctness
+        else "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    )
     lines = [
         "# Evaluation Comparison — `hardened-doc-rag`",
         "",
         f"- **Dataset:** `{comparison.dataset_name}`",
+        f"- **Retrieval Scope:** `{scope_label}`",
         f"- **Top-K:** `{comparison.top_k}`",
         f"- **Generated (UTC):** `{comparison.generated_at_utc}`",
         "",
-        "| Profile | In-Domain | OOD | Page Recall@K | Citation Grounding | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        header,
+        divider,
     ]
     for m in comparison.profiles:
+        correctness_cell = (
+            f" {m.answer_correctness_rate * 100:.1f}% |"
+            if has_correctness and m.answer_correctness_rate is not None
+            else (" N/A |" if has_correctness else "")
+        )
         lines.append(
             f"| `{m.profile.value}` | {m.in_domain_count} | {m.ood_count} "
-            f"| {m.page_recall_at_k * 100:.1f}% | {m.citation_grounding_rate * 100:.1f}% "
-            f"| {m.ood_refusal_rate * 100:.1f}% | {m.failed_validation_count} "
+            f"| {m.page_recall_at_k * 100:.1f}% | {m.citation_grounding_rate * 100:.1f}% |"
+            f"{correctness_cell}"
+            f" {m.ood_refusal_rate * 100:.1f}% | {m.failed_validation_count} "
             f"| {m.total_healing_retries} | {m.p50_latency_ms:.1f} | {m.p95_latency_ms:.1f} |"
         )
     lines.append("")

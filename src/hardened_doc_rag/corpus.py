@@ -7,8 +7,11 @@ Pure domain transforms are exported for direct, mock-free unit testing.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
+import json
+import os
 import re
 import struct
 from collections import Counter
@@ -31,6 +34,7 @@ from hardened_doc_rag.types import (
     GroundedEvidence,
     ModelProvider,
     PageOutcome,
+    PageVisualDescriber,
     PdfSource,
     ProfileConfig,
     ProfileName,
@@ -50,6 +54,8 @@ from hardened_doc_rag.types import (
 __all__ = [
     "Corpus",
     "CorpusStatusSummary",
+    "DiskCachedPdfExtractor",
+    "DiskCachedVisualDescriber",
     "DocumentIngestStatus",
     "ExtractedRawPage",
     "HeadingBlock",
@@ -58,13 +64,17 @@ __all__ = [
     "ProseBlock",
     "QuarantineRecord",
     "TableBlock",
+    "build_lexical_tsquery",
     "build_minhash",
     "chunk_naive_fixed",
     "chunk_preserving_tables",
+    "compact_markdown_table",
     "compute_sha256",
     "deserialize_minhash",
     "evaluate_refusal_gate",
+    "has_image_placeholders",
     "inspect_page",
+    "merge_visual_description",
     "parse_markdown_blocks",
     "serialize_minhash",
 ]
@@ -78,6 +88,22 @@ MAX_GARBLED_RATIO = 0.05
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+_IMAGE_PLACEHOLDER_RE = re.compile(r"<!--\s*image\s*-->", re.IGNORECASE)
+_OUTER_MD_FENCE_RE = re.compile(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+_NO_VISUAL_DATA_SENTINEL = "NO_VISUAL_DATA"
+_LEXICAL_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+_LEXICAL_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "been", "between", "by",
+        "can", "did", "do", "does", "for", "from", "had", "has", "have", "how",
+        "in", "into", "is", "it", "its", "many", "more", "most", "much", "of",
+        "on", "or", "over", "specifically", "such", "than", "that", "the",
+        "their", "them", "there", "these", "they", "this", "those", "to",
+        "under", "was", "were", "what", "when", "where", "which", "who", "why",
+        "will", "with", "would",
+    }
+)
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
 
@@ -101,12 +127,13 @@ dense AS (
 lexical AS (
     SELECT
         chunk_id,
-        ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) AS bm25_score,
+        ts_rank_cd(content_tsv, to_tsquery('english', %s), 1 | 32) AS bm25_score,
         ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) DESC
+            ORDER BY ts_rank_cd(content_tsv, to_tsquery('english', %s), 1 | 32) DESC
         ) AS lexical_rank
     FROM filtered
-    WHERE content_tsv @@ websearch_to_tsquery('english', %s)
+    WHERE %s <> ''
+      AND content_tsv @@ to_tsquery('english', %s)
     ORDER BY bm25_score DESC
     LIMIT %s
 ),
@@ -274,6 +301,83 @@ def deserialize_minhash(blob: bytes, *, num_perm: int = MINHASH_NUM_PERM) -> Min
     return MinHash(num_perm=num_perm, hashvalues=list(values), scheme=MINHASH_SCHEME)
 
 
+def build_lexical_tsquery(query: str, *, max_terms: int = 24) -> str:
+    """Build an OR-joined PostgreSQL `to_tsquery('english', ...)` expression from natural language.
+
+    Avoids `websearch_to_tsquery` AND-ing every word of a long question (which returns 0 hits
+    whenever any single phrasing word is absent from the document). Every emitted token matches
+    `[A-Za-z0-9]+`, making the expression safe for `to_tsquery`.
+    """
+    seen: set[str] = set()
+    terms: list[str] = []
+    for raw in _LEXICAL_TOKEN_RE.findall(query):
+        token = raw.lower()
+        if len(token) < 2 and not token.isdigit():
+            continue
+        if token in _LEXICAL_STOPWORDS or token in seen:
+            continue
+        seen.add(token)
+        terms.append(token)
+        if len(terms) >= max_terms:
+            break
+    return " | ".join(terms)
+
+
+def _compact_sep_cell(cell: str) -> str:
+    stripped = cell.strip()
+    left = ":" if stripped.startswith(":") else ""
+    right = ":" if stripped.endswith(":") else ""
+    return f"{left}---{right}"
+
+
+def compact_markdown_table(table_md: str) -> str:
+    """Strip excess Docling column padding and separator dashes from a Markdown pipe table."""
+    out_lines: list[str] = []
+    for raw_line in table_md.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        inner = stripped.strip("|")
+        cells = inner.split("|")
+        if _TABLE_SEP_RE.match(stripped):
+            compacted = [_compact_sep_cell(c) for c in cells]
+        else:
+            compacted = [_MULTI_SPACE_RE.sub(" ", c.strip()) for c in cells]
+        out_lines.append("| " + " | ".join(compacted) + " |")
+    return "\n".join(out_lines)
+
+
+def _strip_image_placeholders(text: str) -> tuple[str, int]:
+    """Remove Docling `<!-- image -->` HTML comments and return `(remaining_text, count)`."""
+    cleaned, count = _IMAGE_PLACEHOLDER_RE.subn("", text)
+    return cleaned.strip(), count
+
+
+def has_image_placeholders(markdown: str) -> bool:
+    """Return True when Docling emitted one or more `<!-- image -->` placeholders."""
+    return bool(_IMAGE_PLACEHOLDER_RE.search(markdown))
+
+
+def merge_visual_description(markdown: str, visual_description: str) -> str:
+    """Merge VLM chart/figure Markdown into an extracted page without breaking quarantine.
+
+    When the VLM returns empty text or `NO_VISUAL_DATA`, the original Markdown is returned
+    unchanged so decorative image-only pages with < 40 prose chars remain quarantined.
+    """
+    desc = visual_description.strip()
+    fence_match = _OUTER_MD_FENCE_RE.match(desc)
+    if fence_match:
+        desc = fence_match.group(1).strip()
+    if not desc or desc.upper().startswith(_NO_VISUAL_DATA_SENTINEL):
+        return markdown
+
+    prose_only, _ = _strip_image_placeholders(markdown)
+    visual_section = f"### Visual Content (Charts & Figures)\n\n{desc}"
+    if not prose_only:
+        return visual_section
+    return f"{prose_only}\n\n{visual_section}"
+
+
 def _garbled_char_ratio(text: str) -> float:
     non_ws = [ch for ch in text if not ch.isspace()]
     if not non_ws:
@@ -335,7 +439,7 @@ def parse_markdown_blocks(markdown: str) -> list[MarkdownBlock]:
             while idx < len(lines) and _is_pipe_row(lines[idx]):
                 table_lines.append(lines[idx].rstrip())
                 idx += 1
-            blocks.append(TableBlock(raw_markdown="\n".join(table_lines)))
+            blocks.append(TableBlock(raw_markdown=compact_markdown_table("\n".join(table_lines))))
             continue
 
         prose_buf.append(line.rstrip())
@@ -515,7 +619,14 @@ def inspect_page(
     has_table = any(isinstance(b, TableBlock) for b in blocks)
 
     if profile.enable_quarantine:
-        if len(normalized) < MIN_TEXT_CHARS and not has_table:
+        prose_text, image_count = _strip_image_placeholders(normalized)
+        if len(prose_text) < MIN_TEXT_CHARS and not has_table:
+            detail = (
+                f"Image-only page ({image_count} image placeholder(s), "
+                f"{len(prose_text)} prose chars < {MIN_TEXT_CHARS})"
+                if image_count > 0
+                else f"Only {len(prose_text)} chars extracted (< {MIN_TEXT_CHARS})"
+            )
             return _make_quarantined(
                 staging_id=staging_id,
                 source=source,
@@ -523,7 +634,7 @@ def inspect_page(
                 file_sha256=file_sha256,
                 content_sha256=content_sha,
                 reason=QuarantineReason.INSUFFICIENT_TEXT,
-                detail=f"Only {len(normalized)} chars extracted (< {MIN_TEXT_CHARS})",
+                detail=detail,
             )
         garbled = _garbled_char_ratio(normalized)
         if garbled > MAX_GARBLED_RATIO:
@@ -706,6 +817,152 @@ class _DoclingWithFallbackExtractor:
         return pages
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically persist a JSON payload to disk via temp file + rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.stem}.{os.getpid()}.{uuid4().hex}.tmp"
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+class DiskCachedPdfExtractor:
+    """Content-addressed disk cache (`<sha256>.json`) wrapping a `PdfExtractor`.
+
+    Avoids re-running expensive Docling layout/table parsing when iterating on
+    chunking, quarantine rules, deduplication, or embedding models.
+    """
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        inner: PdfExtractor | None = None,
+    ) -> None:
+        self._cache_dir = cache_dir
+        self._inner: PdfExtractor = inner or _DoclingWithFallbackExtractor()
+
+    def _cache_path(self, file_sha256: Sha256Hex) -> Path:
+        return self._cache_dir / f"{file_sha256}.json"
+
+    def _load_cached(self, path: Path) -> list[ExtractedRawPage] | None:
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw_pages = payload.get("pages") if isinstance(payload, dict) else None
+            if not isinstance(raw_pages, list) or not raw_pages:
+                return None
+            return [
+                ExtractedRawPage(
+                    page_number=int(item["page_number"]),
+                    markdown=str(item["markdown"]),
+                    parser_used=str(item["parser_used"]),
+                )
+                for item in raw_pages
+            ]
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
+
+    def _write_cached(
+        self,
+        path: Path,
+        *,
+        doc_id: DocId,
+        file_sha256: Sha256Hex,
+        pages: Sequence[ExtractedRawPage],
+    ) -> None:
+        payload = {
+            "version": 1,
+            "doc_id": str(doc_id),
+            "file_sha256": str(file_sha256),
+            "pages": [
+                {
+                    "page_number": p.page_number,
+                    "markdown": p.markdown,
+                    "parser_used": p.parser_used,
+                }
+                for p in pages
+            ],
+        }
+        _write_json_atomic(path, payload)
+
+    async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+        file_sha = compute_sha256(source.raw_bytes)
+        cache_path = self._cache_path(file_sha)
+        cached = self._load_cached(cache_path)
+        if cached is not None:
+            return cached
+        pages = await self._inner.extract_pages(source)
+        self._write_cached(cache_path, doc_id=source.doc_id, file_sha256=file_sha, pages=pages)
+        return pages
+
+
+def _render_pdf_page_png(raw_bytes: bytes, page_number: int, *, dpi: int = 150) -> bytes:
+    """Render a 1-indexed PDF page to PNG bytes using PyMuPDF."""
+    import pymupdf
+
+    with pymupdf.open(stream=raw_bytes, filetype="pdf") as doc:
+        if page_number < 1 or page_number > len(doc):
+            raise ValueError(f"Page {page_number} out of range (1..{len(doc)})")
+        pix = doc[page_number - 1].get_pixmap(dpi=dpi)
+        return bytes(pix.tobytes("png"))
+
+
+class DiskCachedVisualDescriber:
+    """Content-addressed disk cache (`vlm/<model_slug>/<image_sha256>.json`) for VLM captions."""
+
+    def __init__(self, cache_dir: Path, inner: PageVisualDescriber) -> None:
+        self._cache_dir = cache_dir
+        self._inner = inner
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", inner.model_id).strip("_") or "default"
+        self._vlm_dir = cache_dir / "vlm" / slug
+
+    @property
+    def model_id(self) -> str:
+        return self._inner.model_id
+
+    def _cache_path(self, image_sha: Sha256Hex) -> Path:
+        return self._vlm_dir / f"{image_sha}.json"
+
+    def _load_cached(self, path: Path) -> str | None:
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("description"), str):
+                return str(payload["description"])
+        except (OSError, TypeError, ValueError):
+            return None
+        return None
+
+    def _write_cached(self, path: Path, *, image_sha: Sha256Hex, description: str) -> None:
+        payload = {
+            "version": 1,
+            "model_id": self._inner.model_id,
+            "image_sha256": str(image_sha),
+            "description": description,
+        }
+        _write_json_atomic(path, payload)
+
+    async def describe_page(
+        self,
+        *,
+        image_png: bytes,
+        page_number: int,
+    ) -> str:
+        image_sha = compute_sha256(image_png)
+        cache_path = self._cache_path(image_sha)
+        cached = self._load_cached(cache_path)
+        if cached is not None:
+            return cached
+        description = await self._inner.describe_page(
+            image_png=image_png,
+            page_number=page_number,
+        )
+        if description.strip():
+            self._write_cached(cache_path, image_sha=image_sha, description=description)
+        return description
+
+
 # ---------------------------------------------------------------------------
 # Deep Corpus domain owner (PostgreSQL + pgvector + tsvector)
 # ---------------------------------------------------------------------------
@@ -730,6 +987,9 @@ class Corpus:
         thresholds: RelevanceThresholds = _DEFAULT_THRESHOLDS,
         profile: ProfileConfig = PROFILES[ProfileName.V3_HARDENED],
         extractor: PdfExtractor | None = None,
+        parse_cache_dir: Path | None = None,
+        visual_describer: PageVisualDescriber | None = None,
+        vlm_concurrency: int = 3,
     ) -> None:
         if provider.dimensions != VECTOR_DIMENSIONS:
             raise ValueError(
@@ -740,7 +1000,23 @@ class Corpus:
         self._provider = provider
         self._thresholds = thresholds
         self._profile = profile
-        self._extractor: PdfExtractor = extractor or _DoclingWithFallbackExtractor()
+        if extractor is not None:
+            self._extractor = extractor
+        elif parse_cache_dir is not None:
+            self._extractor = DiskCachedPdfExtractor(parse_cache_dir)
+        else:
+            self._extractor = _DoclingWithFallbackExtractor()
+        if (
+            visual_describer is not None
+            and parse_cache_dir is not None
+            and not isinstance(visual_describer, DiskCachedVisualDescriber)
+        ):
+            self._visual_describer: PageVisualDescriber | None = DiskCachedVisualDescriber(
+                parse_cache_dir, visual_describer
+            )
+        else:
+            self._visual_describer = visual_describer
+        self._vlm_concurrency = max(1, vlm_concurrency)
         self._exact_seen: set[Sha256Hex] = set()
         self._lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
 
@@ -846,9 +1122,15 @@ class Corpus:
                 quarantine_breakdown={},
             )
 
+        raw_pages = await self._enrich_image_pages(
+            source, raw_pages, skip_pages=terminal_pages
+        )
+
         indexed = 0
         chunks_written = 0
         q_counts: Counter[QuarantineReason] = Counter()
+        pending_pages: list[tuple[CleanedPage, list[VerifiedChunk]]] = []
+        batch_exact_seen = set(self._exact_seen)
 
         for raw in raw_pages:
             if raw.page_number in terminal_pages:
@@ -858,7 +1140,7 @@ class Corpus:
                 source=source,
                 file_sha256=file_sha,
                 profile=self._profile,
-                exact_seen=self._exact_seen,
+                exact_seen=batch_exact_seen,
                 lsh_index=self._lsh if self._profile.enable_dedup else None,
             )
             if isinstance(outcome, QuarantinedPage):
@@ -869,11 +1151,22 @@ class Corpus:
             chunks = self._chunk_page(outcome)
             if not chunks:
                 continue
-            vectors = await self._provider.embed([c.content for c in chunks], purpose="document")
-            await self._persist_indexed_page(outcome, chunks, vectors)
-            self._register_dedup(outcome)
-            indexed += 1
-            chunks_written += len(chunks)
+            if self._profile.enable_dedup:
+                batch_exact_seen.add(outcome.content_sha256)
+            pending_pages.append((outcome, chunks))
+
+        if pending_pages:
+            all_texts = [c.content for _, page_chunks in pending_pages for c in page_chunks]
+            all_vectors = await self._provider.embed(all_texts, purpose="document")
+            offset = 0
+            for outcome, page_chunks in pending_pages:
+                next_offset = offset + len(page_chunks)
+                page_vectors = all_vectors[offset:next_offset]
+                offset = next_offset
+                await self._persist_indexed_page(outcome, page_chunks, page_vectors)
+                self._register_dedup(outcome)
+                indexed += 1
+                chunks_written += len(page_chunks)
 
         return DocumentIngestStatus(
             doc_id=source.doc_id,
@@ -884,6 +1177,52 @@ class Corpus:
             chunks_written=chunks_written,
             quarantine_breakdown=dict(q_counts),
         )
+
+    async def _enrich_image_pages(
+        self,
+        source: PdfSource,
+        raw_pages: list[ExtractedRawPage],
+        *,
+        skip_pages: set[int],
+    ) -> list[ExtractedRawPage]:
+        if not self._profile.enable_vlm_captioning or self._visual_describer is None:
+            return raw_pages
+
+        describer = self._visual_describer
+        target_indices = [
+            idx
+            for idx, raw in enumerate(raw_pages)
+            if raw.page_number not in skip_pages and has_image_placeholders(raw.markdown)
+        ]
+        if not target_indices:
+            return raw_pages
+
+        sem = asyncio.Semaphore(self._vlm_concurrency)
+        enriched = list(raw_pages)
+
+        async def _describe_one(idx: int) -> None:
+            raw = raw_pages[idx]
+            async with sem:
+                try:
+                    png_bytes = await asyncio.to_thread(
+                        _render_pdf_page_png, source.raw_bytes, raw.page_number
+                    )
+                    description = await describer.describe_page(
+                        image_png=png_bytes,
+                        page_number=raw.page_number,
+                    )
+                except Exception:
+                    return
+                merged = merge_visual_description(raw.markdown, description)
+                if merged != raw.markdown:
+                    enriched[idx] = ExtractedRawPage(
+                        page_number=raw.page_number,
+                        markdown=merged,
+                        parser_used=f"{raw.parser_used}+vlm",
+                    )
+
+        await asyncio.gather(*(_describe_one(idx) for idx in target_indices))
+        return enriched
 
     def _chunk_page(self, page: CleanedPage) -> list[VerifiedChunk]:
         if self._profile.preserve_tables:
@@ -1058,6 +1397,7 @@ class Corpus:
 
         async with self._pool.connection() as conn, conn.cursor() as cur:
             if self._profile.use_hybrid_rrf:
+                lexical_query = build_lexical_tsquery(query)
                 await cur.execute(
                     _HYBRID_SQL,
                     (
@@ -1071,9 +1411,10 @@ class Corpus:
                         vec_literal,
                         vec_literal,
                         candidate_k,
-                        query,
-                        query,
-                        query,
+                        lexical_query,
+                        lexical_query,
+                        lexical_query,
+                        lexical_query,
                         candidate_k,
                         self._profile.rrf_k,
                         self._profile.rrf_k,

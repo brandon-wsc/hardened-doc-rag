@@ -50,6 +50,7 @@ class ProfileConfig:
     use_hybrid_rrf: bool
     enforce_refusal_gate: bool
     max_healing_retries: int
+    enable_vlm_captioning: bool = False
     top_k: int = 8
     rrf_k: int = 60
     max_chunk_tokens: int = 512
@@ -83,6 +84,7 @@ PROFILES: Mapping[ProfileName, ProfileConfig] = {
         use_hybrid_rrf=True,
         enforce_refusal_gate=True,
         max_healing_retries=2,
+        enable_vlm_captioning=True,
     ),
 }
 
@@ -221,9 +223,9 @@ class ScoredChunk:
 class RelevanceThresholds:
     """Calibrated absolute floor used by the deterministic refusal gate."""
 
-    min_dense_similarity: float = 0.35
+    min_dense_similarity: float = 0.38
     lexical_rescue_dense_floor: float = 0.22
-    lexical_rescue_min_bm25: float = 0.15
+    lexical_rescue_min_bm25: float = 0.28
 
     def passes(self, max_dense_similarity: float, max_bm25_score: float) -> bool:
         passes_dense = max_dense_similarity >= self.min_dense_similarity
@@ -441,6 +443,25 @@ class ModelProvider(Protocol):
         json_schema: dict[str, Any],
     ) -> AsyncIterator[ModelStreamChunk]:
         """Stream JSON constrained by json_schema, ending with ModelCompletionDone."""
+        ...
+
+
+@runtime_checkable
+class PageVisualDescriber(Protocol):
+    """Narrow adapter boundary for VLM chart/figure extraction on image-bearing PDF pages."""
+
+    @property
+    def model_id(self) -> str:
+        """Vision model identifier used to partition disk caches."""
+        ...
+
+    async def describe_page(
+        self,
+        *,
+        image_png: bytes,
+        page_number: int,
+    ) -> str:
+        """Return structured Markdown for charts/figures on the page, or 'NO_VISUAL_DATA'."""
         ...
 
 

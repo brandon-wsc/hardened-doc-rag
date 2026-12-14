@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -11,13 +12,19 @@ from pydantic import ValidationError
 from hardened_doc_rag.corpus import (
     MINHASH_LSH_THRESHOLD,
     MINHASH_NUM_PERM,
+    DiskCachedPdfExtractor,
+    DiskCachedVisualDescriber,
     ExtractedRawPage,
+    build_lexical_tsquery,
     build_minhash,
     chunk_preserving_tables,
+    compact_markdown_table,
     compute_sha256,
     deserialize_minhash,
     evaluate_refusal_gate,
+    has_image_placeholders,
     inspect_page,
+    merge_visual_description,
 )
 from hardened_doc_rag.types import (
     PROFILES,
@@ -81,6 +88,57 @@ class TestQuarantineGate:
         )
         assert isinstance(outcome, QuarantinedPage)
         assert outcome.reason == QuarantineReason.EMPTY_PAGE
+
+    def test_image_placeholder_only_page_is_quarantined_even_above_40_raw_chars(self) -> None:
+        source = _sample_source()
+        raw_md = "\n\n".join(["<!-- image -->"] * 4)  # 62 raw chars, 0 prose chars
+        outcome = inspect_page(
+            ExtractedRawPage(page_number=8, markdown=raw_md, parser_used="docling"),
+            source=source,
+            file_sha256=compute_sha256(source.raw_bytes),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            exact_seen=set(),
+        )
+        assert isinstance(outcome, QuarantinedPage)
+        assert outcome.reason == QuarantineReason.INSUFFICIENT_TEXT
+        assert "4 image placeholder(s)" in outcome.detail
+
+    async def test_disk_cached_pdf_extractor_reuses_sha256_cache(self, tmp_path: Path) -> None:
+        calls = 0
+
+        class _CountingExtractor:
+            async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+                nonlocal calls
+                calls += 1
+                _ = source
+                return [ExtractedRawPage(page_number=1, markdown="# Cached Page", parser_used="docling")]
+
+        cached = DiskCachedPdfExtractor(tmp_path / "parse_cache", inner=_CountingExtractor())
+        src = _sample_source()
+
+        first = await cached.extract_pages(src)
+        second = await cached.extract_pages(src)
+        assert calls == 1
+        assert first == second
+        assert first[0].markdown == "# Cached Page"
+
+    def test_compact_markdown_table_strips_docling_padding(self) -> None:
+        padded = (
+            "| ACCOUNT            | AMOUNT           |\n"
+            "|--------------------|:----------------:|\n"
+            "| 1089200   UTILITY  |   18,443.87      |"
+        )
+        compacted = compact_markdown_table(padded)
+        assert compacted == (
+            "| ACCOUNT | AMOUNT |\n"
+            "| --- | :---: |\n"
+            "| 1089200 UTILITY | 18,443.87 |"
+        )
+
+    def test_build_lexical_tsquery_extracts_or_terms_safely(self) -> None:
+        q = "How much funding was designated under code 1089200 (utility & bulk-buying)?"
+        assert build_lexical_tsquery(q) == "funding | designated | code | 1089200 | utility | bulk | buying"
+        assert build_lexical_tsquery("??? !!!") == ""
 
     def test_garbled_encoding_is_quarantined_in_v3_but_passes_v1(self) -> None:
         source = _sample_source()
@@ -244,3 +302,98 @@ class TestCitedAnswerValidation:
             context={"allowed_pages": frozenset({("10k_2024", 12)})},
         )
         assert cited.citations[0].page_number == 12
+
+
+class _FakeVisualDescriber:
+    def __init__(self, *, model_id: str, response: str) -> None:
+        self._model_id = model_id
+        self._response = response
+        self.calls = 0
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    async def describe_page(
+        self,
+        *,
+        image_png: bytes,
+        page_number: int,
+    ) -> str:
+        _ = (image_png, page_number)
+        self.calls += 1
+        return self._response
+
+
+class TestVlmVisualEnrichment:
+    def test_merge_visual_description_rescues_chart_page_from_quarantine(self) -> None:
+        raw_md = "<!-- image -->\n<!-- image -->"
+        assert has_image_placeholders(raw_md) is True
+
+        vlm_md = (
+            "```markdown\n"
+            "#### Figure 3: Retirement Plans\n\n"
+            "| Generation | % Retiring Later |\n"
+            "| --- | --- |\n"
+            "| Millennials | 68% |\n"
+            "```"
+        )
+        merged = merge_visual_description(raw_md, vlm_md)
+        assert "<!-- image -->" not in merged
+        assert "```" not in merged
+        assert "| Millennials | 68% |" in merged
+
+        source = _sample_source()
+        outcome = inspect_page(
+            ExtractedRawPage(page_number=6, markdown=merged, parser_used="docling+vlm"),
+            source=source,
+            file_sha256=compute_sha256(source.raw_bytes),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            exact_seen=set(),
+            lsh_index=None,
+        )
+        assert isinstance(outcome, CleanedPage)
+
+    def test_no_visual_data_preserves_quarantine_for_decorative_image_page(self) -> None:
+        raw_md = "<!-- image -->\n<!-- image -->"
+        merged = merge_visual_description(raw_md, "NO_VISUAL_DATA")
+        assert merged == raw_md
+
+        source = _sample_source()
+        outcome = inspect_page(
+            ExtractedRawPage(page_number=8, markdown=merged, parser_used="docling"),
+            source=source,
+            file_sha256=compute_sha256(source.raw_bytes),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            exact_seen=set(),
+            lsh_index=None,
+        )
+        assert isinstance(outcome, QuarantinedPage)
+        assert outcome.reason == QuarantineReason.INSUFFICIENT_TEXT
+
+    async def test_disk_cached_visual_describer_partitions_by_model_and_skips_empty(
+        self, tmp_path: Path
+    ) -> None:
+        img = b"fake-png-bytes-page-6"
+        inner_a = _FakeVisualDescriber(model_id="nvidia/nemotron:free", response="| A | 1 |")
+        cached_a = DiskCachedVisualDescriber(tmp_path, inner_a)
+
+        first = await cached_a.describe_page(image_png=img, page_number=6)
+        second = await cached_a.describe_page(image_png=img, page_number=6)
+        assert first == "| A | 1 |"
+        assert second == "| A | 1 |"
+        assert inner_a.calls == 1
+
+        # Different VLM model must not reuse the previous model's cache entry
+        inner_b = _FakeVisualDescriber(model_id="qwen/qwen4-35b-a3b", response="| B | 2 |")
+        cached_b = DiskCachedVisualDescriber(tmp_path, inner_b)
+        other = await cached_b.describe_page(image_png=img, page_number=6)
+        assert other == "| B | 2 |"
+        assert inner_b.calls == 1
+
+        # Empty response must not be persisted to disk
+        inner_empty = _FakeVisualDescriber(model_id="empty/model", response="   ")
+        cached_empty = DiskCachedVisualDescriber(tmp_path, inner_empty)
+        await cached_empty.describe_page(image_png=img, page_number=6)
+        await cached_empty.describe_page(image_png=img, page_number=6)
+        assert inner_empty.calls == 2

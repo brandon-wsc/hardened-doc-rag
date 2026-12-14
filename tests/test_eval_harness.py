@@ -12,11 +12,14 @@ import pytest
 from typer.testing import CliRunner
 
 from hardened_doc_rag.cli import app as cli_app
-from hardened_doc_rag.cli import parse_profile_list
+from hardened_doc_rag.cli import load_pdf_sources, parse_profile_list
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
     SYNTHETIC_OOD_CASES,
     EvalCase,
+    JudgeVerdict,
+    ModelProviderAnswerJudge,
+    _parse_gt_image_paths,
     load_eval_cases_from_jsonl,
     percentile,
     render_comparison_markdown,
@@ -50,6 +53,7 @@ class _ProfileFakeCorpus:
     def __init__(self, profile_name: ProfileName, *, refuse_ood: bool) -> None:
         self.profile = PROFILES[profile_name]
         self._refuse_ood = refuse_ood
+        self.seen_filters: list[SearchFilter] = []
 
     async def retrieve(
         self,
@@ -58,7 +62,8 @@ class _ProfileFakeCorpus:
         filters: SearchFilter,
         top_k: int = 5,
     ) -> RetrievalDecision:
-        _ = (filters, top_k)
+        self.seen_filters.append(filters)
+        _ = top_k
         is_ood = "sourdough" in query.lower() or "world cup" in query.lower()
         if is_ood and self._refuse_ood:
             return RefusedRetrieval(
@@ -234,8 +239,117 @@ class TestEvalHarness:
         assert "| `v3_hardened` |" in md
         assert "100.0%" in md
 
+    async def test_corpus_wide_eval_clears_doc_id_filter(self) -> None:
+        cases = [
+            EvalCase(
+                case_id="fin_1",
+                query="What was Cloud operating margin?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+            ),
+        ]
+        corpus = _ProfileFakeCorpus(ProfileName.V3_HARDENED, refuse_ood=True)
+        engine = QueryEngine(cast(Corpus, corpus), _EvalProvider())
+
+        comparison = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: engine},
+            dataset_name="finance-corpus-wide",
+            top_k=5,
+            corpus_wide=True,
+        )
+        assert corpus.seen_filters == [SearchFilter(domain=DomainId("finance"), doc_id=None)]
+        assert comparison.corpus_wide is True
+        assert "corpus-wide" in render_comparison_markdown(comparison)
+
+    def test_parse_gt_image_paths_extracts_doc_and_page(self) -> None:
+        paths = [
+            "images/finance/6002966/6002966_page_0009.png",
+            "images/finance/6002966/6002966_page_0010.png",
+            "images/finance/6002966/6002966_page_0009.png",
+        ]
+        assert _parse_gt_image_paths(paths) == (("6002966", 9), ("6002966", 10))
+
+    async def test_eval_with_answer_judge_and_concurrency(self) -> None:
+        class _StaticJudge:
+            async def grade(
+                self,
+                *,
+                query: str,
+                reference_answer: str,
+                candidate_answer: str,
+            ) -> JudgeVerdict:
+                _ = (query, reference_answer)
+                return JudgeVerdict(correct=("31.4%" in candidate_answer), rationale="matched figure")
+
+        cases = [
+            EvalCase(
+                case_id="fin_1",
+                query="What was Cloud operating margin?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+                reference_answer="Cloud operating margin was 31.4%.",
+            ),
+            EvalCase(
+                case_id="ood_1",
+                query="How do I bake sourdough bread?",
+                is_out_of_domain=True,
+            ),
+        ]
+        corpus = _ProfileFakeCorpus(ProfileName.V3_HARDENED, refuse_ood=True)
+        engine = QueryEngine(cast(Corpus, corpus), _EvalProvider())
+
+        comparison = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: engine},
+            dataset_name="finance-judged",
+            top_k=5,
+            concurrency=2,
+            judge=_StaticJudge(),
+        )
+        m = comparison.profiles[0]
+        assert m.answer_correctness_rate == 1.0
+        md = render_comparison_markdown(comparison)
+        assert "Answer Correctness" in md
+        assert "| 100.0% | 100.0% | 100.0% |" in md
+
+    async def test_model_provider_answer_judge_parses_structured_verdict(self) -> None:
+        class _JudgeProvider:
+            @property
+            def dimensions(self) -> int:
+                return VECTOR_DIMENSIONS
+
+            async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+                _ = (texts, purpose)
+                return []
+
+            async def stream_structured(
+                self,
+                messages: Sequence[ChatMessage],
+                *,
+                json_schema: dict[str, Any],
+            ) -> AsyncIterator[ModelStreamChunk]:
+                _ = (messages, json_schema)
+                raw = json.dumps({"correct": True, "rationale": "Exact numerical match."})
+                yield ModelTextDelta(delta=raw)
+                yield ModelCompletionDone(raw_json=raw, input_tokens=20, output_tokens=10)
+
+        judge = ModelProviderAnswerJudge(_JudgeProvider())
+        verdict = await judge.grade(
+            query="What was margin?",
+            reference_answer="31.4%",
+            candidate_answer="Cloud margin was 31.4%.",
+        )
+        assert verdict.correct is True
+        assert verdict.rationale == "Exact numerical match."
+
 
 class TestEvalCli:
+    def test_load_pdf_sources_skips_macos_appledouble_files(self, tmp_path: pathlib.Path) -> None:
+        (tmp_path / "._hidden.pdf").write_bytes(b"appledouble")
+        (tmp_path / "12345.pdf").write_bytes(b"%PDF-1.4")
+        sources = load_pdf_sources(tmp_path, domain="finance")
+        assert [str(s.doc_id) for s in sources] == ["12345"]
     def test_parse_profile_list(self) -> None:
         assert parse_profile_list("v1_naive, v3_hardened, v1_naive") == [
             ProfileName.V1_NAIVE,
