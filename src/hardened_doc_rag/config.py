@@ -32,6 +32,11 @@ class AppSettings(BaseSettings):
     embedding_model: str = Field(default="qwen/qwen3-embedding-8b")
     embedding_dimensions: int = Field(default=VECTOR_DIMENSIONS)
 
+    # Optional VLM endpoint for chart/figure extraction on image-bearing pages
+    vlm_api_key: str | None = Field(default=None)
+    vlm_base_url: str | None = Field(default=None)
+    vlm_model: str | None = Field(default="nvidia/nemotron-3.5-super-vl:free")
+
     # Access control & demo rate limits
     magic_token: str = Field(default="")
     session_secret: str = Field(default="")
@@ -54,6 +59,14 @@ class AppSettings(BaseSettings):
     @property
     def resolved_embedding_base_url(self) -> str:
         return self.embedding_base_url or self.openai_base_url
+
+    @property
+    def resolved_vlm_api_key(self) -> str:
+        return self.vlm_api_key or self.openai_api_key
+
+    @property
+    def resolved_vlm_base_url(self) -> str:
+        return self.vlm_base_url or self.openai_base_url
 
     @property
     def relevance_thresholds(self) -> RelevanceThresholds:

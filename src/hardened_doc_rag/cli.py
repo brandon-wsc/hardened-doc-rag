@@ -21,7 +21,7 @@ from hardened_doc_rag.eval_harness import (
     render_comparison_markdown,
     run_ab_benchmark,
 )
-from hardened_doc_rag.providers import make_provider
+from hardened_doc_rag.providers import make_provider, make_visual_describer
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
 from hardened_doc_rag.web import create_app_from_env
@@ -68,9 +68,11 @@ async def _run_ingest(
     profile: ProfileName,
     force: bool,
     parse_cache_dir: pathlib.Path | None,
+    enable_vlm: bool,
     settings: AppSettings,
 ) -> dict[str, Any]:
     provider = make_provider(settings)
+    visual_describer = make_visual_describer(settings) if enable_vlm else None
     resolved_cache_dir = parse_cache_dir or (
         pathlib.Path(settings.parse_cache_dir) if settings.parse_cache_dir else None
     )
@@ -81,6 +83,7 @@ async def _run_ingest(
             profile=PROFILES[profile],
             thresholds=settings.relevance_thresholds,
             parse_cache_dir=resolved_cache_dir,
+            visual_describer=visual_describer,
         )
         await corpus.ensure_ready()
         report = await corpus.ingest(sources, force_reingest=force)
@@ -122,6 +125,13 @@ def ingest(
             help="Optional directory to cache extracted PDF page Markdown by file SHA-256.",
         ),
     ] = None,
+    vlm: Annotated[
+        bool,
+        typer.Option(
+            "--vlm/--no-vlm",
+            help="Use configured VLM_MODEL to describe chart/figure pages (V3_HARDENED only).",
+        ),
+    ] = True,
 ) -> None:
     """Parse, quarantine, chunk, dedup, embed, and index PDFs into PostgreSQL."""
     try:
@@ -136,6 +146,7 @@ def ingest(
             profile=profile,
             force=force,
             parse_cache_dir=parse_cache_dir,
+            enable_vlm=vlm,
             settings=AppSettings(),
         )
     )

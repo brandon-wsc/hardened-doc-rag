@@ -50,6 +50,7 @@ class ProfileConfig:
     use_hybrid_rrf: bool
     enforce_refusal_gate: bool
     max_healing_retries: int
+    enable_vlm_captioning: bool = False
     top_k: int = 8
     rrf_k: int = 60
     max_chunk_tokens: int = 512
@@ -83,6 +84,7 @@ PROFILES: Mapping[ProfileName, ProfileConfig] = {
         use_hybrid_rrf=True,
         enforce_refusal_gate=True,
         max_healing_retries=2,
+        enable_vlm_captioning=True,
     ),
 }
 
@@ -441,6 +443,26 @@ class ModelProvider(Protocol):
         json_schema: dict[str, Any],
     ) -> AsyncIterator[ModelStreamChunk]:
         """Stream JSON constrained by json_schema, ending with ModelCompletionDone."""
+        ...
+
+
+@runtime_checkable
+class PageVisualDescriber(Protocol):
+    """Narrow adapter boundary for VLM chart/figure extraction on image-bearing PDF pages."""
+
+    @property
+    def model_id(self) -> str:
+        """Vision model identifier used to partition disk caches."""
+        ...
+
+    async def describe_page(
+        self,
+        *,
+        image_png: bytes,
+        page_number: int,
+        existing_markdown: str,
+    ) -> str:
+        """Return structured Markdown for charts/figures on the page, or 'NO_VISUAL_DATA'."""
         ...
 
 
