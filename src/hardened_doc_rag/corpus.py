@@ -1008,6 +1008,8 @@ class Corpus:
         indexed = 0
         chunks_written = 0
         q_counts: Counter[QuarantineReason] = Counter()
+        pending_pages: list[tuple[CleanedPage, list[VerifiedChunk]]] = []
+        batch_exact_seen = set(self._exact_seen)
 
         for raw in raw_pages:
             if raw.page_number in terminal_pages:
@@ -1017,7 +1019,7 @@ class Corpus:
                 source=source,
                 file_sha256=file_sha,
                 profile=self._profile,
-                exact_seen=self._exact_seen,
+                exact_seen=batch_exact_seen,
                 lsh_index=self._lsh if self._profile.enable_dedup else None,
             )
             if isinstance(outcome, QuarantinedPage):
@@ -1028,11 +1030,22 @@ class Corpus:
             chunks = self._chunk_page(outcome)
             if not chunks:
                 continue
-            vectors = await self._provider.embed([c.content for c in chunks], purpose="document")
-            await self._persist_indexed_page(outcome, chunks, vectors)
-            self._register_dedup(outcome)
-            indexed += 1
-            chunks_written += len(chunks)
+            if self._profile.enable_dedup:
+                batch_exact_seen.add(outcome.content_sha256)
+            pending_pages.append((outcome, chunks))
+
+        if pending_pages:
+            all_texts = [c.content for _, page_chunks in pending_pages for c in page_chunks]
+            all_vectors = await self._provider.embed(all_texts, purpose="document")
+            offset = 0
+            for outcome, page_chunks in pending_pages:
+                next_offset = offset + len(page_chunks)
+                page_vectors = all_vectors[offset:next_offset]
+                offset = next_offset
+                await self._persist_indexed_page(outcome, page_chunks, page_vectors)
+                self._register_dedup(outcome)
+                indexed += 1
+                chunks_written += len(page_chunks)
 
         return DocumentIngestStatus(
             doc_id=source.doc_id,

@@ -38,7 +38,7 @@ class OpenAIModelProvider:
         embedding_base_url: str | None = None,
         embed_batch_size: int = 64,
         timeout_seconds: float = 60.0,
-        max_tokens: int = 2048,
+        max_tokens: int = 8192,
     ) -> None:
         if not api_key:
             raise ValueError("OPENAI_API_KEY must be set")
