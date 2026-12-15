@@ -270,6 +270,85 @@ class TestEvalHarness:
         ]
         assert _parse_gt_image_paths(paths) == (("6002966", 9), ("6002966", 10))
 
+    async def test_full_page_recall_requires_all_expected_pages(self) -> None:
+        class _MultiPageFakeCorpus(_ProfileFakeCorpus):
+            def __init__(self, returned_pages: tuple[int, ...]) -> None:
+                super().__init__(ProfileName.V3_HARDENED, refuse_ood=True)
+                self._returned_pages = returned_pages
+
+            async def retrieve(
+                self,
+                query: str,
+                *,
+                filters: SearchFilter,
+                top_k: int = 5,
+            ) -> RetrievalDecision:
+                self.seen_filters.append(filters)
+                _ = top_k
+                chunks = tuple(
+                    ScoredChunk(
+                        chunk_id=ChunkId(uuid4()),
+                        doc_id=DocId("fin_10k"),
+                        page_number=page,
+                        domain=DomainId("finance"),
+                        has_table=True,
+                        content="| Cloud | 31.4% |",
+                        dense_similarity=0.84,
+                        bm25_score=0.52,
+                        rrf_score=0.032,
+                    )
+                    for page in self._returned_pages
+                )
+                return GroundedEvidence(
+                    query=query,
+                    chunks=chunks,
+                    max_dense_similarity=0.84,
+                    max_bm25_score=0.52,
+                    top_rrf_score=0.032,
+                    thresholds=RelevanceThresholds(),
+                )
+
+        cases = [
+            EvalCase(
+                case_id="fin_multi",
+                query="What was Cloud operating margin across pages 3 and 4?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3), ("fin_10k", 4)),
+            ),
+        ]
+
+        partial_engine = QueryEngine(
+            cast(Corpus, _MultiPageFakeCorpus((3,))),
+            _EvalProvider(),
+        )
+        partial_cmp = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: partial_engine},
+            dataset_name="finance-multi-partial",
+            top_k=5,
+        )
+        partial_metrics = partial_cmp.profiles[0]
+        assert partial_metrics.page_recall_at_k == 1.0
+        assert partial_metrics.full_page_recall_at_k == 0.0
+        partial_md = render_comparison_markdown(partial_cmp)
+        assert "Full-Page Recall@K" in partial_md
+        assert "| 100.0% | 0.0% |" in partial_md
+
+        full_engine = QueryEngine(
+            cast(Corpus, _MultiPageFakeCorpus((3, 4))),
+            _EvalProvider(),
+        )
+        full_cmp = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: full_engine},
+            dataset_name="finance-multi-full",
+            top_k=5,
+        )
+        full_metrics = full_cmp.profiles[0]
+        assert full_metrics.page_recall_at_k == 1.0
+        assert full_metrics.full_page_recall_at_k == 1.0
+        assert "Full-Page Recall@K" in render_comparison_markdown(full_cmp)
+
     async def test_eval_with_answer_judge_and_concurrency(self) -> None:
         class _StaticJudge:
             async def grade(
@@ -311,7 +390,7 @@ class TestEvalHarness:
         assert m.answer_correctness_rate == 1.0
         md = render_comparison_markdown(comparison)
         assert "Answer Correctness" in md
-        assert "| 100.0% | 100.0% | 100.0% |" in md
+        assert "| 100.0% | 100.0% | 100.0% | 100.0% |" in md
 
     async def test_model_provider_answer_judge_parses_structured_verdict(self) -> None:
         class _JudgeProvider:
