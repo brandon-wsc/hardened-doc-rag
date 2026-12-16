@@ -27,6 +27,7 @@ from datasketch import MinHash, MinHashLSH
 from hardened_doc_rag.types import (
     PROFILES,
     VECTOR_DIMENSIONS,
+    VISUAL_CONTENT_HEADING,
     ChunkId,
     ChunkReranker,
     CleanedPage,
@@ -373,7 +374,7 @@ def merge_visual_description(markdown: str, visual_description: str) -> str:
         return markdown
 
     prose_only, _ = _strip_image_placeholders(markdown)
-    visual_section = f"### Visual Content (Charts & Figures)\n\n{desc}"
+    visual_section = f"{VISUAL_CONTENT_HEADING}\n\n{desc}"
     if not prose_only:
         return visual_section
     return f"{prose_only}\n\n{visual_section}"

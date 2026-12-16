@@ -32,7 +32,12 @@ from hardened_doc_rag.access import (
 )
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
-from hardened_doc_rag.providers import make_provider, make_reranker
+from hardened_doc_rag.providers import (
+    make_page_image_store,
+    make_provider,
+    make_query_visual_reader,
+    make_reranker,
+)
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
     PROFILES,
@@ -391,7 +396,12 @@ def create_app(
                 reranker=reranker,
             )
             await corpus.ensure_ready()
-            live_engine = QueryEngine(corpus, provider)
+            live_engine = QueryEngine(
+                corpus,
+                provider,
+                visual_reader=make_query_visual_reader(cfg),
+                page_image_store=make_page_image_store(cfg),
+            )
             runtime = WebRuntime(engine=live_engine, gate=resolved_gate)
             app.state.pool = pool
             app.state.runtime = runtime

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import pathlib
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import uuid4
 
+import fitz
 import httpx
 import pytest
 
@@ -23,14 +25,18 @@ from hardened_doc_rag.access import (
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.providers import (
+    DirectoryPdfPageImageStore,
     OpenRouterReranker,
     _ensure_strict_schema,
+    make_page_image_store,
+    make_query_visual_reader,
     make_reranker,
 )
 from hardened_doc_rag.query_engine import IncrementalJsonAnswerExtractor, QueryEngine
 from hardened_doc_rag.types import (
     PROFILES,
     VECTOR_DIMENSIONS,
+    VISUAL_CONTENT_HEADING,
     AnswerDeltaEvent,
     AnsweredOutcome,
     ChatMessage,
@@ -44,8 +50,10 @@ from hardened_doc_rag.types import (
     ModelCompletionDone,
     ModelStreamChunk,
     ModelTextDelta,
+    PageImageStore,
     ProfileName,
     QueryRequest,
+    QueryVisualReader,
     RefusalReason,
     RefusedOutcome,
     RefusedRetrieval,
@@ -65,6 +73,7 @@ class _FakeProvider:
     def __init__(self, payloads: list[str]) -> None:
         self._payloads = list(payloads)
         self.stream_calls = 0
+        self.captured_messages: list[list[ChatMessage]] = []
 
     @property
     def dimensions(self) -> int:
@@ -80,7 +89,8 @@ class _FakeProvider:
         *,
         json_schema: dict[str, Any],
     ) -> AsyncIterator[ModelStreamChunk]:
-        _ = (messages, json_schema)
+        _ = json_schema
+        self.captured_messages.append(list(messages))
         raw = self._payloads[self.stream_calls]
         self.stream_calls += 1
         step = 11
@@ -540,3 +550,266 @@ class TestCorpusReranking:
         assert len(reranker.calls) == 1
         assert [c.content for c in decision.chunks] == ["chunk-0", "chunk-1"]
         assert all(c.rerank_score is None for c in decision.chunks)
+
+
+class _FakePageImageStore:
+    def __init__(
+        self,
+        pages: dict[tuple[str, int], bytes],
+        *,
+        visual_pages: set[tuple[str, int]] | None = None,
+    ) -> None:
+        self._pages = dict(pages)
+        self._visual_pages = set(visual_pages) if visual_pages is not None else set()
+        self.requested: list[tuple[str, int]] = []
+
+    def has_visual_elements(self, doc_id: str, page_number: int) -> bool:
+        return (doc_id, page_number) in self._visual_pages
+
+    def load_page_png(self, doc_id: str, page_number: int) -> bytes | None:
+        self.requested.append((doc_id, page_number))
+        return self._pages.get((doc_id, page_number))
+
+
+class _FakeQueryVisualReader:
+    def __init__(
+        self,
+        response: str = "Chart peak occurred in Q3 2024 at 42.5%.",
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self._response = response
+        self._error = error
+        self.calls: list[tuple[str, list[tuple[str, int, bytes]]]] = []
+
+    @property
+    def model_id(self) -> str:
+        return "fake/query-vlm"
+
+    async def read_visual_pages(
+        self,
+        *,
+        query: str,
+        pages: Sequence[tuple[str, int, bytes]],
+    ) -> str:
+        self.calls.append((query, list(pages)))
+        if self._error is not None:
+            raise self._error
+        return self._response
+
+
+def _visual_chunk(doc_id: str, page_number: int, body: str = "Figure 1 chart") -> ScoredChunk:
+    return ScoredChunk(
+        chunk_id=ChunkId(uuid4()),
+        doc_id=DocId(doc_id),
+        page_number=page_number,
+        domain=DomainId("finance"),
+        has_table=False,
+        content=f"{VISUAL_CONTENT_HEADING}\n\n{body}",
+        dense_similarity=0.80,
+        bm25_score=0.40,
+        rrf_score=0.032,
+    )
+
+
+class TestQueryVisualReading:
+    async def test_v3_hardened_reads_visual_pages_injects_context_and_caps_pages(self) -> None:
+        chunks = (
+            _visual_chunk("doc_a", 2, "Chart A"),
+            _visual_chunk("doc_a", 2, "Duplicate page 2 chunk"),
+            _visual_chunk("doc_a", 5, "Chart B"),
+            _visual_chunk("doc_b", 1, "Chart C"),
+        )
+        evidence = GroundedEvidence(
+            query="When did the margin peak?",
+            chunks=chunks,
+            max_dense_similarity=0.80,
+            max_bm25_score=0.40,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        good_json = (
+            '{"answer": "Margin peaked in Q3 2024 at 42.5%.", '
+            '"citations": [{"doc_id": "doc_a", "page_number": 2, "quote": "Q3 2024 at 42.5%"}]}'
+        )
+        provider = _FakeProvider([good_json])
+        store = _FakePageImageStore(
+            {
+                ("doc_a", 2): b"png-a-2",
+                ("doc_a", 5): b"png-a-5",
+                ("doc_b", 1): b"png-b-1",
+            }
+        )
+        reader = _FakeQueryVisualReader("Observed (doc_a, p.2): peak is 42.5% in Q3 2024.")
+        assert isinstance(store, PageImageStore)
+        assert isinstance(reader, QueryVisualReader)
+
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(evidence, ProfileName.V3_HARDENED)),
+            provider,
+            visual_reader=reader,
+            page_image_store=store,
+            max_visual_pages=2,
+        )
+        outcome = await engine.ask(QueryRequest(query="When did the margin peak?")).collect()
+
+        assert isinstance(outcome, AnsweredOutcome)
+        assert store.requested == [("doc_a", 2), ("doc_a", 5)]
+        assert len(reader.calls) == 1
+        assert reader.calls[0] == (
+            "When did the margin peak?",
+            [("doc_a", 2, b"png-a-2"), ("doc_a", 5, b"png-a-5")],
+        )
+        system_msg, user_msg = provider.captured_messages[0]
+        assert "prefer the direct visual inspection" in system_msg.content
+        assert "[Query-Time Visual Inspection of Original Page Images]" in user_msg.content
+        assert "Observed (doc_a, p.2): peak is 42.5% in Q3 2024." in user_msg.content
+
+    async def test_never_calls_visual_reader_on_refused_v2_or_pure_text(self) -> None:
+        store = _FakePageImageStore({("doc_a", 2): b"png-a-2", ("10k_2024", 12): b"png-12"})
+        reader = _FakeQueryVisualReader()
+
+        # 1. RefusedRetrieval (OOD)
+        refused = RefusedRetrieval(
+            query="Best pasta recipe?",
+            reason=RefusalReason.BELOW_RELEVANCE_THRESHOLD,
+            max_dense_similarity=0.12,
+            max_bm25_score=0.0,
+            top_rrf_score=0.016,
+            thresholds=RelevanceThresholds(),
+        )
+        refused_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(refused, ProfileName.V3_HARDENED)),
+            _FakeProvider([]),
+            visual_reader=reader,
+            page_image_store=store,
+        )
+        refused_outcome = await refused_engine.ask(QueryRequest(query="Best pasta recipe?")).collect()
+        assert isinstance(refused_outcome, RefusedOutcome)
+        assert reader.calls == []
+
+        # 2. V2_HYBRID_TABLE (even with visual chunks)
+        visual_evidence = GroundedEvidence(
+            query="What is on chart A?",
+            chunks=(_visual_chunk("doc_a", 2),),
+            max_dense_similarity=0.80,
+            max_bm25_score=0.40,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        v2_json = (
+            '{"answer": "Chart A.", '
+            '"citations": [{"doc_id": "doc_a", "page_number": 2, "quote": "Figure 1 chart"}]}'
+        )
+        v2_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(visual_evidence, ProfileName.V2_HYBRID_TABLE)),
+            _FakeProvider([v2_json]),
+            visual_reader=reader,
+            page_image_store=store,
+        )
+        v2_outcome = await v2_engine.ask(QueryRequest(query="What is on chart A?")).collect()
+        assert isinstance(v2_outcome, AnsweredOutcome)
+        assert reader.calls == []
+
+        # 3. Pure text chunks (no VISUAL_CONTENT_HEADING) under V3_HARDENED
+        text_json = (
+            '{"answer": "Cloud margin was 31.4%.", '
+            '"citations": [{"doc_id": "10k_2024", "page_number": 12, "quote": "Cloud | 31.4%"}]}'
+        )
+        text_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence(), ProfileName.V3_HARDENED)),
+            _FakeProvider([text_json]),
+            visual_reader=reader,
+            page_image_store=store,
+        )
+        text_outcome = await text_engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(text_outcome, AnsweredOutcome)
+        assert reader.calls == []
+
+    async def test_visual_reader_exception_fails_open_to_text_chunks(self) -> None:
+        evidence = GroundedEvidence(
+            query="What is on chart A?",
+            chunks=(_visual_chunk("doc_a", 2, "Revenue grew to $50M."),),
+            max_dense_similarity=0.80,
+            max_bm25_score=0.40,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        good_json = (
+            '{"answer": "Revenue grew to $50M.", '
+            '"citations": [{"doc_id": "doc_a", "page_number": 2, "quote": "Revenue grew to $50M."}]}'
+        )
+        provider = _FakeProvider([good_json])
+        store = _FakePageImageStore({("doc_a", 2): b"png-a-2"})
+        reader = _FakeQueryVisualReader(error=RuntimeError("VLM upstream timeout"))
+
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(evidence, ProfileName.V3_HARDENED)),
+            provider,
+            visual_reader=reader,
+            page_image_store=store,
+        )
+        outcome = await engine.ask(QueryRequest(query="What is on chart A?")).collect()
+
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.answer.answer == "Revenue grew to $50M."
+        assert len(reader.calls) == 1
+        _, user_msg = provider.captured_messages[0]
+        assert "[Query-Time Visual Inspection of Original Page Images]" not in user_msg.content
+
+
+class TestDirectoryPdfPageImageStore:
+    def test_rejects_path_traversal_and_missing_pdfs_and_caches_renders(
+        self,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        pdf_dir = tmp_path / "pdfs"
+        cache_dir = tmp_path / "cache"
+        pdf_dir.mkdir()
+
+        pdf_path = pdf_dir / "sample_report.pdf"
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), "Quarterly Chart 2024")
+        doc.save(pdf_path)
+        doc.close()
+
+        # Place a decoy PDF outside pdf_dir to verify traversal cannot reach it
+        decoy = tmp_path / "secret.pdf"
+        decoy.write_bytes(pdf_path.read_bytes())
+
+        store = DirectoryPdfPageImageStore(pdf_dir, cache_dir=cache_dir, dpi=72)
+        assert isinstance(store, PageImageStore)
+
+        assert store.load_page_png("../secret", 1) is None
+        assert store.load_page_png("sub/doc", 1) is None
+        assert store.load_page_png(r"sub\doc", 1) is None
+        assert store.load_page_png("", 1) is None
+        assert store.load_page_png("missing_doc", 1) is None
+        assert store.load_page_png("sample_report", 0) is None
+        assert store.load_page_png("sample_report", 2) is None
+
+        png_bytes = store.load_page_png("sample_report", 1)
+        assert png_bytes is not None
+        assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+        cached_file = cache_dir / "page_pngs" / "sample_report_p1_dpi72.png"
+        assert cached_file.is_file()
+        assert cached_file.read_bytes() == png_bytes
+
+        # Removing source PDF still serves from disk cache
+        pdf_path.unlink()
+        assert store.load_page_png("sample_report", 1) == png_bytes
+
+    def test_factory_helpers_respect_config(self, tmp_path: pathlib.Path) -> None:
+        assert make_query_visual_reader(AppSettings(openai_api_key="", query_vlm_model="qwen/qwen4-35b-a3b")) is None
+        assert make_query_visual_reader(AppSettings(openai_api_key="sk-key", query_vlm_model="")) is None
+        reader = make_query_visual_reader(
+            AppSettings(openai_api_key="sk-key", query_vlm_model="qwen/qwen4-35b-a3b")
+        )
+        assert reader is not None
+        assert reader.model_id == "qwen/qwen4-35b-a3b"
+
+        assert make_page_image_store(AppSettings(pdf_source_dir=None)) is None
+        store = make_page_image_store(AppSettings(pdf_source_dir=None), pdf_dir=tmp_path)
+        assert isinstance(store, DirectoryPdfPageImageStore)

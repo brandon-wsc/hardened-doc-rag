@@ -23,7 +23,13 @@ from hardened_doc_rag.eval_harness import (
     run_ab_benchmark,
     write_case_diagnostics_jsonl,
 )
-from hardened_doc_rag.providers import make_provider, make_reranker, make_visual_describer
+from hardened_doc_rag.providers import (
+    make_page_image_store,
+    make_provider,
+    make_query_visual_reader,
+    make_reranker,
+    make_visual_describer,
+)
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
 from hardened_doc_rag.web import create_app_from_env
@@ -181,10 +187,16 @@ async def _run_eval(
     concurrency: int,
     use_judge: bool,
     enable_rerank: bool = True,
+    pdf_dir: pathlib.Path | None = None,
+    enable_query_vlm: bool = True,
     settings: AppSettings,
 ) -> BenchmarkComparison:
     provider = make_provider(settings)
     reranker = make_reranker(settings) if enable_rerank else None
+    visual_reader = make_query_visual_reader(settings) if enable_query_vlm else None
+    page_image_store = (
+        make_page_image_store(settings, pdf_dir=pdf_dir) if enable_query_vlm else None
+    )
     judge = ModelProviderAnswerJudge(provider) if use_judge else None
     async with AsyncConnectionPool(
         conninfo=settings.database_url,
@@ -204,7 +216,12 @@ async def _run_eval(
             if not schema_ready:
                 await corpus.ensure_ready()
                 schema_ready = True
-            engines[profile] = QueryEngine(corpus, provider)
+            engines[profile] = QueryEngine(
+                corpus,
+                provider,
+                visual_reader=visual_reader,
+                page_image_store=page_image_store,
+            )
         return await run_ab_benchmark(
             cases,
             engines,
@@ -270,6 +287,20 @@ def eval_cmd(
             help="Use configured RERANK_MODEL for second-stage reranking (V3_HARDENED only).",
         ),
     ] = True,
+    pdf_dir: Annotated[
+        pathlib.Path | None,
+        typer.Option(
+            "--pdf-dir",
+            help="Optional directory of source PDFs (<doc_id>.pdf) for query-time visual reading.",
+        ),
+    ] = None,
+    query_vlm: Annotated[
+        bool,
+        typer.Option(
+            "--query-vlm/--no-query-vlm",
+            help="Inspect retrieved visual page PNGs at query time via QUERY_VLM_MODEL (V3_HARDENED only).",
+        ),
+    ] = True,
     output: Annotated[
         pathlib.Path | None,
         typer.Option("--output", help="Optional Markdown file path to write results."),
@@ -307,6 +338,8 @@ def eval_cmd(
                 concurrency=concurrency,
                 use_judge=judge,
                 enable_rerank=rerank,
+                pdf_dir=pdf_dir,
+                enable_query_vlm=query_vlm,
                 settings=AppSettings(),
             )
         )
