@@ -25,13 +25,23 @@ Corpus for Runs 1–4: 6 real `finance` PDFs (84 pages total: `2025833`, `269881
 | R4 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v2_hybrid_table` | 95.8% | 70.8% | 33.3% | 0.0% | Control (no VLM, no healing); 5 failed validations |
 | R4 | 2026-12-14 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` | 95.8% | **95.8%** | **66.7%** | **100.0%** | **+VLM chart extraction** (25/29 image pages enriched, 4 `NO_VISUAL_DATA`); **0 failed validations**, 2 healing retries |
 
+### Run 5: Scaled Finance Corpus (24 PDFs, 79 In-Domain QAs + 4 OOD)
+
+Corpus for Run 5: 24 real `finance` PDFs (~405 pages), 79 in-domain QAs (`text_only`: 28, `image_plus_text_as_answer`: 20, `image_only`: 17, `table_required`: 14) + 4 synthetic OOD queries. VLM (`v3_hardened`): `nvidia/nemotron-3.5-super-vl:free` (original 6 PDFs) + `qwen/qwen4-35b-a3b` (18 new PDFs, swapped after `:free` timed out at >20s).
+
+| Run | Date (UTC) | Scope & Top-K | LLM | Profile | Page Recall@K | Full-Page Recall@K | Citation Grounding | Answer Correctness | OOD Refusal | Notes |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| R5 | 2026-12-16 | Corpus-wide (`doc_id=None`), `K=8` | `deepseek-v4.1-flash-1017` | `v1_naive` | 88.6% | 57.0% | 81.0% | 46.8% | 0.0% | 3 failed validations; p50 6.8s, p95 208.4s |
+| R5 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v2_hybrid_table` | 82.3% | 46.8% | 72.2% | 46.8% | 0.0% | 6 failed validations; RRF without reranker lost recall vs dense-only |
+| R5 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` | **92.4%** | **62.0%** | **89.9%** | **64.6%** | **100.0%** | **0 failed validations**, 3 healing retries; p50 7.2s, p95 19.9s |
+
 ---
 
 ## 2. Core RAG Findings
 
 ### 2.1 Evaluation Methodology: Metric Illusions
 - **Single-doc filtering hides retrieval weakness:** Scoping retrieval to `case.doc_id` made `Page Recall@5 = 100.0%` across all profiles on 6–24 page PDFs. Realistic evaluation requires **corpus-wide retrieval (`doc_id=None`)**.
-- **Any-page Recall hides multi-page misses:** Our current `Page Recall@K` passes if *any one* ground-truth page appears in Top-K. On multi-page `summarization` / `causal_reasoning` cases (`expected_pages` spanning 4–5 pages), retrieving 2 of 5 pages still scored 100% Recall — while omitting the exact page holding the key statistic (`62%` on `5913150` p.12–13; volatility/monetary policy on `6360569` p.1 & p.4). **Next:** track **Full-Page Recall@K** alongside Any-Page Recall@K.
+- **Any-page Recall hides multi-page misses:** Our original `Page Recall@K` passes if *any one* ground-truth page appears in Top-K. On multi-page `summarization` / `causal_reasoning` cases (`expected_pages` spanning 4–5 pages), retrieving 2 of 5 pages still scored 100% Recall while omitting the exact page holding the key statistic (`62%` on `5913150` p.12–13; volatility/monetary policy on `6360569` p.1 & p.4). In R5 (24 PDFs, 79 QAs), adding **Full-Page Recall@K** exposed a **30.4 pp** gap on `v3_hardened` (**92.4%** Any-Page vs. **62.0%** Full-Page) and **31.6–35.5 pp** gaps on `v1_naive` and `v2_hybrid_table`.
 - **Citation Grounding overstates quality:** In R2 (`v3_hardened`), `Citation Grounding` was **83.3%** (`table_required` 100%), yet `Answer Correctness` was only **45.8%** (`table_required` 66.7%). Citing the right page does not guarantee extracting or computing the right number.
 
 ### 2.2 Multimodality: Hard Ceiling of Text-Only RAG
@@ -68,7 +78,7 @@ Corpus for Runs 1–4: 6 real `finance` PDFs (84 pages total: `2025833`, `269881
 ## 3. Open RAG Backlog (Tracked as We Scale)
 
 - [x] **VLM Captioning for Chart/Figure Pages:** Implemented in R4 (`v3_hardened` ingest-time chart-to-Markdown-table extraction with `NO_VISUAL_DATA` sentinel and content-addressed disk cache; lifted Answer Correctness 45.8% -> 66.7%). Future follow-up: evaluate query-time vision fallback for ultra-dense charts if needed at scale.
-- [ ] **Full-Page Recall@K Metric:** Add multi-page completeness tracking alongside Any-Page Recall@K.
-- [ ] **Reranker (Top-20 -> Top-K):** Test cross-encoder / LLM reranking as corpus scales from 6 PDFs -> 30–114 `finance` PDFs.
+- [x] **Full-Page Recall@K Metric:** Added in R5 (`CaseEvalResult.full_page_recalled` / `ProfileEvalMetrics.full_page_recall_at_k`), exposing a 30.4 pp gap between Any-Page (92.4%) and Full-Page (62.0%) recall on 24 finance PDFs.
+- [ ] **Reranker (Top-20 -> Top-K):** Test cross-encoder / LLM reranking on the 24+ PDF finance corpus to close the 62.0% Full-Page Recall@8 gap and fix `v2_hybrid_table` RRF recall loss.
 - [ ] **Table-Footnote & Heading Breadcrumb Binding:** Attach hierarchical heading breadcrumbs and adjacent footnote/unit lines to `TableBlock` chunks, and evaluate row-group splitting with repeated headers for oversized tables.
 - [ ] **70,000-Page pgvector HNSW Filtering:** Evaluate `hnsw.iterative_scan = relaxed_order` or `(profile, domain)` partial HNSW indexes before scaling across all 8 domains.
