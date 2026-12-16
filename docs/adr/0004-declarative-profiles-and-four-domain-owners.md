@@ -11,12 +11,12 @@ Splitting ingestion and retrieval across loose procedural scripts (`01_fetch`, `
 ## Decision
 
 1. Organize core logic around four framework-free domain owners under `src/hardened_doc_rag/`:
-   - `Corpus` (`corpus.py`): PDF extraction orchestration, deterministic quarantine rules, table-preserving Markdown chunking, MinHash LSH deduplication, transactional Postgres staging/indexing, single-CTE hybrid retrieval (`_HYBRID_SQL`), and deterministic refusal gating (`evaluate_refusal_gate`).
+   - `Corpus` (`corpus.py`): PDF extraction orchestration, deterministic quarantine rules, table-preserving Markdown chunking, MinHash LSH deduplication, transactional Postgres staging/indexing, single-CTE hybrid retrieval (`_HYBRID_SQL`), deterministic refusal gating (`evaluate_refusal_gate`), and optional post-refusal-gate second-stage reranking (only after `GroundedEvidence` passes the gate so OOD queries incur zero reranker calls).
    - `QueryEngine` (`query_engine.py`): orchestrates `Corpus.retrieve(...)`, short-circuits `RefusedRetrieval` before generation, runs strict JSON Schema streaming, verifies citations, and executes bounded self-healing retries.
    - `AccessGate` (`access.py`): Magic Link HMAC token/cookie signing, per-session sliding-window rate limits, and global daily turn budget.
-   - `ModelProvider` & `PageVisualDescriber` (`providers.py`): narrow protocols isolating external OpenAI/OpenRouter embedding, structured streaming, and VLM chart/figure extraction calls.
+   - `ModelProvider`, `PageVisualDescriber`, & `ChunkReranker` (`providers.py`): narrow protocols isolating external OpenAI/OpenRouter embedding, structured streaming, VLM chart/figure extraction, and `/rerank` calls.
 2. Keep all four core modules plus `types.py` and `config.py` free of web/UI frameworks (`fastapi`, `starlette`, `chainlit`, `uvicorn`), enforced by `scripts/check-boundaries.py`.
-3. Represent benchmark configurations declaratively via `PROFILES` (`v1_naive`, `v2_hybrid_table`, `v3_hardened`) in `types.py` (including `enable_vlm_captioning` for `v3_hardened`) so ingestion, retrieval, and evaluation share one source of truth.
+3. Represent benchmark configurations declaratively via `PROFILES` (`v1_naive`, `v2_hybrid_table`, `v3_hardened`) in `types.py` (including `enable_vlm_captioning` and `enable_reranker` for `v3_hardened`) so ingestion, retrieval, and evaluation share one source of truth.
 
 ## Consequences
 

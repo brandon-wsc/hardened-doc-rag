@@ -37,6 +37,11 @@ class AppSettings(BaseSettings):
     vlm_base_url: str | None = Field(default=None)
     vlm_model: str | None = Field(default="nvidia/nemotron-3.5-super-vl:free")
 
+    # Optional reranker endpoint for second-stage cross-encoder scoring (V3_HARDENED)
+    rerank_api_key: str | None = Field(default=None)
+    rerank_base_url: str | None = Field(default=None)
+    rerank_model: str | None = Field(default="cohere/rerank-5-fast")
+
     # Access control & demo rate limits
     magic_token: str = Field(default="")
     session_secret: str = Field(default="")
@@ -67,6 +72,14 @@ class AppSettings(BaseSettings):
     @property
     def resolved_vlm_base_url(self) -> str:
         return self.vlm_base_url or self.openai_base_url
+
+    @property
+    def resolved_rerank_api_key(self) -> str:
+        return self.rerank_api_key or self.openai_api_key
+
+    @property
+    def resolved_rerank_base_url(self) -> str:
+        return self.rerank_base_url or self.openai_base_url
 
     @property
     def relevance_thresholds(self) -> RelevanceThresholds:

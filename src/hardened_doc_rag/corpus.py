@@ -16,7 +16,7 @@ import re
 import struct
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -28,6 +28,7 @@ from hardened_doc_rag.types import (
     PROFILES,
     VECTOR_DIMENSIONS,
     ChunkId,
+    ChunkReranker,
     CleanedPage,
     DocId,
     DomainId,
@@ -990,6 +991,7 @@ class Corpus:
         parse_cache_dir: Path | None = None,
         visual_describer: PageVisualDescriber | None = None,
         vlm_concurrency: int = 3,
+        reranker: ChunkReranker | None = None,
     ) -> None:
         if provider.dimensions != VECTOR_DIMENSIONS:
             raise ValueError(
@@ -1017,6 +1019,7 @@ class Corpus:
         else:
             self._visual_describer = visual_describer
         self._vlm_concurrency = max(1, vlm_concurrency)
+        self._reranker = reranker
         self._exact_seen: set[Sha256Hex] = set()
         self._lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
 
@@ -1386,9 +1389,11 @@ class Corpus:
         filters: SearchFilter = _DEFAULT_FILTER,
         top_k: int | None = None,
     ) -> RetrievalDecision:
-        """Run hybrid (or dense-only for V1) retrieval and enforce the deterministic refusal gate."""
+        """Run hybrid (or dense-only for V1) retrieval, refusal gating, and optional reranking."""
         limit = top_k or self._profile.top_k
         candidate_k = max(limit * 4, 24)
+        should_rerank = self._profile.enable_reranker and self._reranker is not None
+        sql_limit = candidate_k * 2 if should_rerank else limit
         embeddings = await self._provider.embed([query], purpose="query")
         vec_literal = _format_vector_literal(embeddings[0])
 
@@ -1419,7 +1424,7 @@ class Corpus:
                         self._profile.rrf_k,
                         self._profile.rrf_k,
                         vec_literal,
-                        limit,
+                        sql_limit,
                     ),
                 )
             else:
@@ -1437,7 +1442,7 @@ class Corpus:
                         filters.has_table,
                         filters.has_table,
                         vec_literal,
-                        limit,
+                        sql_limit,
                     ),
                 )
             rows = await cur.fetchall()
@@ -1458,11 +1463,50 @@ class Corpus:
             )
             for row in rows
         ]
-        return evaluate_refusal_gate(
+        decision = evaluate_refusal_gate(
             query,
             chunks,
             self._thresholds,
             enforce_gate=self._profile.enforce_refusal_gate,
+        )
+        if isinstance(decision, RefusedRetrieval) or not should_rerank:
+            return decision
+        return await self._rerank_evidence(decision, limit=limit)
+
+    async def _rerank_evidence(
+        self,
+        decision: GroundedEvidence,
+        *,
+        limit: int,
+    ) -> GroundedEvidence:
+        assert self._reranker is not None
+        try:
+            results = await self._reranker.rerank(
+                decision.query,
+                [c.content for c in decision.chunks],
+                top_n=limit,
+            )
+        except Exception:
+            results = []
+
+        seen: set[int] = set()
+        reranked: list[ScoredChunk] = []
+        for res in results:
+            if 0 <= res.index < len(decision.chunks) and res.index not in seen:
+                seen.add(res.index)
+                reranked.append(
+                    replace(decision.chunks[res.index], rerank_score=res.relevance_score)
+                )
+
+        final_chunks = tuple(reranked[:limit]) if reranked else decision.chunks[:limit]
+        return GroundedEvidence(
+            query=decision.query,
+            chunks=final_chunks,
+            max_dense_similarity=decision.max_dense_similarity,
+            max_bm25_score=decision.max_bm25_score,
+            top_rrf_score=decision.top_rrf_score,
+            thresholds=decision.thresholds,
+            gate_bypassed=decision.gate_bypassed,
         )
 
     async def quarantine_report(
