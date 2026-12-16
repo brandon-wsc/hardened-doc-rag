@@ -54,6 +54,8 @@ class ProfileConfig:
     enable_vlm_captioning: bool = False
     enable_reranker: bool = False
     enable_query_visual_reading: bool = False
+    enable_adjacent_page_expansion: bool = False
+    max_adjacent_chunks: int = 8
     top_k: int = 8
     rrf_k: int = 60
     max_chunk_tokens: int = 512
@@ -90,6 +92,7 @@ PROFILES: Mapping[ProfileName, ProfileConfig] = {
         enable_vlm_captioning=True,
         enable_reranker=True,
         enable_query_visual_reading=True,
+        enable_adjacent_page_expansion=True,
     ),
 }
 

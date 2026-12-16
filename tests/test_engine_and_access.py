@@ -6,6 +6,7 @@ import json
 import pathlib
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import uuid4
@@ -23,7 +24,7 @@ from hardened_doc_rag.access import (
     SessionGrant,
 )
 from hardened_doc_rag.config import AppSettings
-from hardened_doc_rag.corpus import Corpus
+from hardened_doc_rag.corpus import Corpus, select_adjacent_page_targets
 from hardened_doc_rag.providers import (
     DirectoryPdfPageImageStore,
     OpenRouterReranker,
@@ -254,9 +255,21 @@ class TestAccessGate:
 
 
 class _FakeDbCursor:
-    def __init__(self, rows: list[tuple[Any, ...]], captured_params: list[tuple[Any, ...]]) -> None:
+    def __init__(
+        self,
+        rows: list[tuple[Any, ...]],
+        captured_params: list[tuple[Any, ...]],
+        *,
+        adjacent_rows: list[tuple[Any, ...]] | None = None,
+        adjacent_error: Exception | None = None,
+        captured_sql: list[str] | None = None,
+    ) -> None:
         self._rows = rows
+        self._adjacent_rows = adjacent_rows
+        self._adjacent_error = adjacent_error
         self._captured_params = captured_params
+        self._captured_sql = captured_sql
+        self._last_is_adjacent = False
 
     async def __aenter__(self) -> _FakeDbCursor:
         return self
@@ -265,30 +278,68 @@ class _FakeDbCursor:
         return None
 
     async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
-        _ = sql
         self._captured_params.append(params)
+        if self._captured_sql is not None:
+            self._captured_sql.append(sql)
+        self._last_is_adjacent = "page_number = ANY" in sql
+        if self._last_is_adjacent and self._adjacent_error is not None:
+            raise self._adjacent_error
 
     async def fetchall(self) -> list[tuple[Any, ...]]:
+        if self._last_is_adjacent and self._adjacent_rows is not None:
+            return list(self._adjacent_rows)
         return list(self._rows)
 
 
 class _FakeDbConnection:
-    def __init__(self, rows: list[tuple[Any, ...]], captured_params: list[tuple[Any, ...]]) -> None:
+    def __init__(
+        self,
+        rows: list[tuple[Any, ...]],
+        captured_params: list[tuple[Any, ...]],
+        *,
+        adjacent_rows: list[tuple[Any, ...]] | None = None,
+        adjacent_error: Exception | None = None,
+        captured_sql: list[str] | None = None,
+    ) -> None:
         self._rows = rows
+        self._adjacent_rows = adjacent_rows
+        self._adjacent_error = adjacent_error
         self._captured_params = captured_params
+        self._captured_sql = captured_sql
 
     def cursor(self) -> _FakeDbCursor:
-        return _FakeDbCursor(self._rows, self._captured_params)
+        return _FakeDbCursor(
+            self._rows,
+            self._captured_params,
+            adjacent_rows=self._adjacent_rows,
+            adjacent_error=self._adjacent_error,
+            captured_sql=self._captured_sql,
+        )
 
 
 class _FakeDbPool:
-    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+    def __init__(
+        self,
+        rows: list[tuple[Any, ...]],
+        *,
+        adjacent_rows: list[tuple[Any, ...]] | None = None,
+        adjacent_error: Exception | None = None,
+    ) -> None:
         self._rows = rows
+        self._adjacent_rows = adjacent_rows
+        self._adjacent_error = adjacent_error
         self.captured_params: list[tuple[Any, ...]] = []
+        self.captured_sql: list[str] = []
 
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[_FakeDbConnection]:
-        yield _FakeDbConnection(self._rows, self.captured_params)
+        yield _FakeDbConnection(
+            self._rows,
+            self.captured_params,
+            adjacent_rows=self._adjacent_rows,
+            adjacent_error=self._adjacent_error,
+            captured_sql=self.captured_sql,
+        )
 
 
 class _FakeReranker:
@@ -489,7 +540,10 @@ class TestCorpusReranking:
             pool,
             _FakeProvider([]),
             thresholds=thresholds,
-            profile=PROFILES[ProfileName.V3_HARDENED],
+            profile=replace(
+                PROFILES[ProfileName.V3_HARDENED],
+                enable_adjacent_page_expansion=False,
+            ),
             reranker=reranker,
         )
 
@@ -540,7 +594,10 @@ class TestCorpusReranking:
         corpus = Corpus(
             pool,
             _FakeProvider([]),
-            profile=PROFILES[ProfileName.V3_HARDENED],
+            profile=replace(
+                PROFILES[ProfileName.V3_HARDENED],
+                enable_adjacent_page_expansion=False,
+            ),
             reranker=reranker,
         )
 
@@ -813,3 +870,170 @@ class TestDirectoryPdfPageImageStore:
         assert make_page_image_store(AppSettings(pdf_source_dir=None)) is None
         store = make_page_image_store(AppSettings(pdf_source_dir=None), pdf_dir=tmp_path)
         assert isinstance(store, DirectoryPdfPageImageStore)
+
+
+def _scored_chunk(
+    doc_id: str,
+    page_number: int,
+    content: str = "chunk",
+    *,
+    rrf: float = 0.03,
+) -> ScoredChunk:
+    return ScoredChunk(
+        chunk_id=ChunkId(uuid4()),
+        doc_id=DocId(doc_id),
+        page_number=page_number,
+        domain=DomainId("finance"),
+        has_table=False,
+        content=content,
+        dense_similarity=0.80,
+        bm25_score=0.40,
+        rrf_score=rrf,
+    )
+
+
+def _adjacent_sql_row(
+    *,
+    doc_id: str,
+    page: int,
+    content: str,
+    has_table: bool = False,
+) -> tuple[Any, ...]:
+    return (uuid4(), doc_id, page, "finance", has_table, content)
+
+
+class TestAdjacentPageExpansion:
+    def test_select_adjacent_page_targets_dominance_ties_bounds_and_dedup(self) -> None:
+        assert select_adjacent_page_targets(()) is None
+
+        # Dominant doc has more chunks even if another doc appears first
+        chunks_majority = (
+            _scored_chunk("other_doc", 10),
+            _scored_chunk("main_doc", 5),
+            _scored_chunk("main_doc", 3),
+        )
+        assert select_adjacent_page_targets(chunks_majority) == (DocId("main_doc"), (4, 6, 2))
+
+        # Tie breaks by earliest appearance in ranked chunks
+        chunks_tie = (
+            _scored_chunk("first_doc", 1),
+            _scored_chunk("second_doc", 4),
+            _scored_chunk("second_doc", 5),
+            _scored_chunk("first_doc", 2),
+        )
+        assert select_adjacent_page_targets(chunks_tie) == (DocId("first_doc"), (3,))
+
+        # Lower bound excludes page 0 and excludes pages already present
+        chunks_page_one = (_scored_chunk("solo", 1),)
+        assert select_adjacent_page_targets(chunks_page_one) == (DocId("solo"), (2,))
+
+    async def test_v3_hardened_expands_from_pool_and_db_respects_cap_and_preserves_gate_scores(
+        self,
+    ) -> None:
+        rows = [
+            _sql_row(doc_id="10k", page=5, content="p5-main", dense=0.84, bm25=0.50, rrf=0.033),
+            _sql_row(doc_id="10k", page=8, content="p8-main", dense=0.72, bm25=0.35, rrf=0.030),
+            _sql_row(doc_id="10k", page=4, content="p4-pool-low", dense=0.60, bm25=0.20, rrf=0.021),
+            _sql_row(doc_id="10k", page=4, content="p4-pool-high", dense=0.61, bm25=0.21, rrf=0.028),
+            _sql_row(doc_id="other", page=6, content="other-p6", dense=0.59, bm25=0.10, rrf=0.024),
+        ]
+        # Reranker picks p5-main (idx 0) then p8-main (idx 1) -> adjacent targets: (4, 6, 7, 9).
+        # Page 4 is covered by candidate_pool (2 chunks); pages 6, 7, 9 fetched via batched SQL.
+        adjacent_rows = [
+            _adjacent_sql_row(doc_id="10k", page=6, content="p6-db-a"),
+            _adjacent_sql_row(doc_id="10k", page=7, content="p7-db-a"),
+            _adjacent_sql_row(doc_id="10k", page=9, content="p9-db-a"),
+        ]
+        pool = _FakeDbPool(rows, adjacent_rows=adjacent_rows)
+        reranker = _FakeReranker(
+            [
+                RerankResult(index=0, relevance_score=0.96),
+                RerankResult(index=1, relevance_score=0.88),
+            ]
+        )
+        thresholds = RelevanceThresholds()
+        profile = replace(PROFILES[ProfileName.V3_HARDENED], max_adjacent_chunks=3)
+        corpus = Corpus(
+            pool,
+            _FakeProvider([]),
+            thresholds=thresholds,
+            profile=profile,
+            reranker=reranker,
+        )
+
+        decision = await corpus.retrieve("Multi-page revenue breakdown", top_k=2)
+
+        assert isinstance(decision, GroundedEvidence)
+        assert [c.content for c in decision.chunks] == [
+            "p5-main",
+            "p8-main",
+            "p4-pool-high",
+            "p4-pool-low",
+            "p6-db-a",
+        ]
+        assert decision.chunks[0].rerank_score == 0.96
+        assert decision.chunks[1].rerank_score == 0.88
+        assert decision.chunks[4].dense_similarity == 0.0
+        assert decision.chunks[4].bm25_score == 0.0
+        assert decision.chunks[4].rrf_score == 0.0
+        assert len(pool.captured_sql) == 2
+        assert pool.captured_params[1] == ("v3_hardened", "10k", [6, 7, 9])
+        assert decision.max_dense_similarity == 0.84
+        assert decision.max_bm25_score == 0.50
+        assert decision.top_rrf_score == 0.033
+        assert decision.thresholds == thresholds
+        assert decision.gate_bypassed is False
+
+    async def test_never_expands_on_refused_or_v2_hybrid_table(self) -> None:
+        ood_rows = [
+            _sql_row(doc_id="10k", page=2, content="irrelevant", dense=0.11, bm25=0.0, rrf=0.015),
+        ]
+        ood_pool = _FakeDbPool(
+            ood_rows,
+            adjacent_rows=[_adjacent_sql_row(doc_id="10k", page=3, content="p3-should-not-load")],
+        )
+        ood_corpus = Corpus(
+            ood_pool,
+            _FakeProvider([]),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+        )
+        ood_decision = await ood_corpus.retrieve("Best pasta recipe?", top_k=2)
+        assert isinstance(ood_decision, RefusedRetrieval)
+        assert len(ood_pool.captured_sql) == 1
+
+        v2_rows = [
+            _sql_row(doc_id="10k", page=2, content="p2-main", dense=0.81, bm25=0.42, rrf=0.032),
+        ]
+        v2_pool = _FakeDbPool(
+            v2_rows,
+            adjacent_rows=[_adjacent_sql_row(doc_id="10k", page=3, content="p3-should-not-load")],
+        )
+        v2_corpus = Corpus(
+            v2_pool,
+            _FakeProvider([]),
+            profile=PROFILES[ProfileName.V2_HYBRID_TABLE],
+        )
+        v2_decision = await v2_corpus.retrieve("Revenue margin?", top_k=2)
+        assert isinstance(v2_decision, GroundedEvidence)
+        assert [c.content for c in v2_decision.chunks] == ["p2-main"]
+        assert len(v2_pool.captured_sql) == 1
+
+    async def test_adjacent_sql_exception_fails_open_cleanly(self) -> None:
+        rows = [
+            _sql_row(doc_id="10k", page=3, content="p3-main", dense=0.82, bm25=0.45, rrf=0.032),
+            _sql_row(doc_id="10k", page=2, content="p2-pool", dense=0.60, bm25=0.20, rrf=0.025),
+        ]
+        pool = _FakeDbPool(rows, adjacent_error=RuntimeError("db connection reset"))
+        reranker = _FakeReranker([RerankResult(index=0, relevance_score=0.95)])
+        corpus = Corpus(
+            pool,
+            _FakeProvider([]),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            reranker=reranker,
+        )
+
+        decision = await corpus.retrieve("Multi-page query", top_k=1)
+
+        assert isinstance(decision, GroundedEvidence)
+        assert [c.content for c in decision.chunks] == ["p3-main", "p2-pool"]
+        assert len(pool.captured_sql) == 2
