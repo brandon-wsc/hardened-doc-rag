@@ -32,7 +32,7 @@ from hardened_doc_rag.access import (
 )
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
-from hardened_doc_rag.providers import make_provider
+from hardened_doc_rag.providers import make_provider, make_reranker
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
     PROFILES,
@@ -382,11 +382,13 @@ def create_app(
 
         async with AsyncConnectionPool(conninfo=cfg.database_url, open=False) as pool:
             provider = make_provider(cfg)
+            reranker = make_reranker(cfg)
             corpus = Corpus(
                 pool,
                 provider,
                 profile=PROFILES[profile_name],
                 thresholds=cfg.relevance_thresholds,
+                reranker=reranker,
             )
             await corpus.ensure_ready()
             live_engine = QueryEngine(corpus, provider)

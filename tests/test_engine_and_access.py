@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import uuid4
+
+import httpx
+import pytest
 
 from hardened_doc_rag.access import (
     AccessGate,
@@ -15,8 +20,13 @@ from hardened_doc_rag.access import (
     QuotaRejected,
     SessionGrant,
 )
+from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
-from hardened_doc_rag.providers import _ensure_strict_schema
+from hardened_doc_rag.providers import (
+    OpenRouterReranker,
+    _ensure_strict_schema,
+    make_reranker,
+)
 from hardened_doc_rag.query_engine import IncrementalJsonAnswerExtractor, QueryEngine
 from hardened_doc_rag.types import (
     PROFILES,
@@ -25,6 +35,7 @@ from hardened_doc_rag.types import (
     AnsweredOutcome,
     ChatMessage,
     ChunkId,
+    ChunkReranker,
     CitedAnswer,
     DocId,
     DomainId,
@@ -39,6 +50,7 @@ from hardened_doc_rag.types import (
     RefusedOutcome,
     RefusedRetrieval,
     RelevanceThresholds,
+    RerankResult,
     RetrievalDecision,
     RetryResetEvent,
     ScoredChunk,
@@ -229,3 +241,302 @@ class TestAccessGate:
         daily_cap = gate.authorize_turn(sid)
         assert isinstance(daily_cap, QuotaRejected)
         assert daily_cap.scope == "daily_budget"
+
+
+class _FakeDbCursor:
+    def __init__(self, rows: list[tuple[Any, ...]], captured_params: list[tuple[Any, ...]]) -> None:
+        self._rows = rows
+        self._captured_params = captured_params
+
+    async def __aenter__(self) -> _FakeDbCursor:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        _ = sql
+        self._captured_params.append(params)
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+
+class _FakeDbConnection:
+    def __init__(self, rows: list[tuple[Any, ...]], captured_params: list[tuple[Any, ...]]) -> None:
+        self._rows = rows
+        self._captured_params = captured_params
+
+    def cursor(self) -> _FakeDbCursor:
+        return _FakeDbCursor(self._rows, self._captured_params)
+
+
+class _FakeDbPool:
+    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+        self._rows = rows
+        self.captured_params: list[tuple[Any, ...]] = []
+
+    @asynccontextmanager
+    async def connection(self) -> AsyncIterator[_FakeDbConnection]:
+        yield _FakeDbConnection(self._rows, self.captured_params)
+
+
+class _FakeReranker:
+    def __init__(
+        self,
+        results: list[RerankResult] | None = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self._results = results or []
+        self._error = error
+        self.calls: list[tuple[str, list[str], int]] = []
+
+    @property
+    def model_id(self) -> str:
+        return "fake/rerank"
+
+    async def rerank(
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        top_n: int,
+    ) -> list[RerankResult]:
+        self.calls.append((query, list(documents), top_n))
+        if self._error is not None:
+            raise self._error
+        return list(self._results)
+
+
+def _sql_row(
+    *,
+    doc_id: str,
+    page: int,
+    content: str,
+    dense: float,
+    bm25: float,
+    rrf: float,
+    dense_rank: int | None = 1,
+    lexical_rank: int | None = 1,
+) -> tuple[Any, ...]:
+    return (
+        uuid4(),
+        doc_id,
+        page,
+        "finance",
+        True,
+        content,
+        dense,
+        bm25,
+        dense_rank,
+        lexical_rank,
+        rrf,
+    )
+
+
+class TestOpenRouterReranker:
+    async def test_rerank_sends_expected_payload_and_filters_results(self) -> None:
+        captured: dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["url"] = str(request.url)
+            captured["auth"] = request.headers.get("Authorization")
+            captured["body"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"index": 1, "relevance_score": 0.41},
+                        {"index": 99, "relevance_score": 0.99},
+                        {"index": -1, "relevance_score": 0.98},
+                        {"index": 2, "relevance_score": 0.95},
+                        {"index": 2, "relevance_score": 0.50},
+                        {"index": 0, "relevance_score": 0.72},
+                    ]
+                },
+            )
+
+        reranker = OpenRouterReranker(
+            api_key="sk-test-key",
+            base_url="https://openrouter.ai/api/v1/",
+            rerank_model="cohere/rerank-5-fast",
+            retry_base_seconds=0.0,
+            transport=httpx.MockTransport(handler),
+        )
+        assert isinstance(reranker, ChunkReranker)
+
+        results = await reranker.rerank(
+            "What was Cloud margin?",
+            ["doc-a", "doc-b", "doc-c"],
+            top_n=2,
+        )
+
+        assert captured["url"] == "https://openrouter.ai/api/v1/rerank"
+        assert captured["auth"] == "Bearer sk-test-key"
+        assert captured["body"] == {
+            "model": "cohere/rerank-5-fast",
+            "query": "What was Cloud margin?",
+            "documents": ["doc-a", "doc-b", "doc-c"],
+            "top_n": 2,
+        }
+        assert results == [
+            RerankResult(index=2, relevance_score=0.95),
+            RerankResult(index=0, relevance_score=0.72),
+            RerankResult(index=1, relevance_score=0.41),
+        ]
+
+    async def test_rerank_retries_transient_429_and_succeeds(self) -> None:
+        attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            _ = request
+            attempts += 1
+            if attempts < 3:
+                return httpx.Response(429, text="rate limited")
+            return httpx.Response(
+                200,
+                json={"results": [{"index": 0, "relevance_score": 0.88}]},
+            )
+
+        reranker = OpenRouterReranker(
+            api_key="sk-test-key",
+            base_url="https://openrouter.ai/api/v1",
+            rerank_model="cohere/rerank-5-fast",
+            max_retries=3,
+            retry_base_seconds=0.0,
+            transport=httpx.MockTransport(handler),
+        )
+        results = await reranker.rerank("margin", ["doc-a"], top_n=1)
+
+        assert attempts == 3
+        assert results == [RerankResult(index=0, relevance_score=0.88)]
+
+    async def test_rerank_wraps_errors_without_leaking_httpx_types(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            _ = request
+            return httpx.Response(503, text="service unavailable")
+
+        reranker = OpenRouterReranker(
+            api_key="sk-test-key",
+            base_url="https://openrouter.ai/api/v1",
+            rerank_model="cohere/rerank-5-fast",
+            max_retries=1,
+            retry_base_seconds=0.0,
+            transport=httpx.MockTransport(handler),
+        )
+        with pytest.raises(RuntimeError, match="HTTP 503") as exc_info:
+            await reranker.rerank("margin", ["doc-a"], top_n=1)
+        assert not isinstance(exc_info.value, httpx.HTTPError)
+
+    def test_make_reranker_respects_config_presence(self) -> None:
+        assert make_reranker(AppSettings(openai_api_key="", rerank_model="cohere/rerank-5-fast")) is None
+        assert make_reranker(AppSettings(openai_api_key="sk-key", rerank_model="")) is None
+        configured = make_reranker(
+            AppSettings(openai_api_key="sk-key", rerank_model="cohere/rerank-5-fast")
+        )
+        assert isinstance(configured, OpenRouterReranker)
+        assert configured.model_id == "cohere/rerank-5-fast"
+
+
+class TestCorpusReranking:
+    async def test_ood_query_refuses_without_calling_reranker(self) -> None:
+        rows = [
+            _sql_row(doc_id="10k", page=1, content="irrelevant", dense=0.12, bm25=0.0, rrf=0.016),
+        ]
+        pool = _FakeDbPool(rows)
+        reranker = _FakeReranker([RerankResult(index=0, relevance_score=0.99)])
+        corpus = Corpus(
+            pool,
+            _FakeProvider([]),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            reranker=reranker,
+        )
+
+        decision = await corpus.retrieve("Best pasta recipe?", top_k=5)
+
+        assert isinstance(decision, RefusedRetrieval)
+        assert decision.reason == RefusalReason.BELOW_RELEVANCE_THRESHOLD
+        assert len(reranker.calls) == 0
+
+    async def test_v3_hardened_reranks_candidate_pool_and_preserves_gate_scores(self) -> None:
+        rows = [
+            _sql_row(doc_id="10k", page=1, content="chunk-0", dense=0.81, bm25=0.45, rrf=0.032),
+            _sql_row(doc_id="10k", page=2, content="chunk-1", dense=0.62, bm25=0.20, rrf=0.029),
+            _sql_row(doc_id="10k", page=3, content="chunk-2", dense=0.55, bm25=0.10, rrf=0.025),
+        ]
+        pool = _FakeDbPool(rows)
+        reranker = _FakeReranker(
+            [
+                RerankResult(index=2, relevance_score=0.97),
+                RerankResult(index=0, relevance_score=0.84),
+                RerankResult(index=1, relevance_score=0.12),
+            ]
+        )
+        thresholds = RelevanceThresholds()
+        corpus = Corpus(
+            pool,
+            _FakeProvider([]),
+            thresholds=thresholds,
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            reranker=reranker,
+        )
+
+        decision = await corpus.retrieve("What was Cloud margin?", top_k=2)
+
+        assert isinstance(decision, GroundedEvidence)
+        # top_k=2 -> candidate_k=24 -> sql_limit=48
+        assert pool.captured_params[0][-1] == 48
+        assert reranker.calls == [("What was Cloud margin?", ["chunk-0", "chunk-1", "chunk-2"], 2)]
+        assert [c.content for c in decision.chunks] == ["chunk-2", "chunk-0"]
+        assert [c.rerank_score for c in decision.chunks] == [0.97, 0.84]
+        assert decision.max_dense_similarity == 0.81
+        assert decision.max_bm25_score == 0.45
+        assert decision.top_rrf_score == 0.032
+        assert decision.thresholds == thresholds
+        assert decision.gate_bypassed is False
+
+    async def test_v2_hybrid_table_never_invokes_reranker(self) -> None:
+        rows = [
+            _sql_row(doc_id="10k", page=1, content="chunk-0", dense=0.81, bm25=0.45, rrf=0.032),
+            _sql_row(doc_id="10k", page=2, content="chunk-1", dense=0.62, bm25=0.20, rrf=0.029),
+        ]
+        pool = _FakeDbPool(rows)
+        reranker = _FakeReranker([RerankResult(index=1, relevance_score=0.99)])
+        corpus = Corpus(
+            pool,
+            _FakeProvider([]),
+            profile=PROFILES[ProfileName.V2_HYBRID_TABLE],
+            reranker=reranker,
+        )
+
+        decision = await corpus.retrieve("What was Cloud margin?", top_k=2)
+
+        assert isinstance(decision, GroundedEvidence)
+        assert pool.captured_params[0][-1] == 2
+        assert len(reranker.calls) == 0
+        assert [c.content for c in decision.chunks] == ["chunk-0", "chunk-1"]
+        assert all(c.rerank_score is None for c in decision.chunks)
+
+    async def test_reranker_exception_falls_back_to_rrf_top_k(self) -> None:
+        rows = [
+            _sql_row(doc_id="10k", page=1, content="chunk-0", dense=0.81, bm25=0.45, rrf=0.032),
+            _sql_row(doc_id="10k", page=2, content="chunk-1", dense=0.62, bm25=0.20, rrf=0.029),
+            _sql_row(doc_id="10k", page=3, content="chunk-2", dense=0.55, bm25=0.10, rrf=0.025),
+        ]
+        pool = _FakeDbPool(rows)
+        reranker = _FakeReranker(error=RuntimeError("rerank service timeout"))
+        corpus = Corpus(
+            pool,
+            _FakeProvider([]),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            reranker=reranker,
+        )
+
+        decision = await corpus.retrieve("What was Cloud margin?", top_k=2)
+
+        assert isinstance(decision, GroundedEvidence)
+        assert len(reranker.calls) == 1
+        assert [c.content for c in decision.chunks] == ["chunk-0", "chunk-1"]
+        assert all(c.rerank_score is None for c in decision.chunks)

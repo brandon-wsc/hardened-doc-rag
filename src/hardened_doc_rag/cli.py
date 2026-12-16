@@ -21,7 +21,7 @@ from hardened_doc_rag.eval_harness import (
     render_comparison_markdown,
     run_ab_benchmark,
 )
-from hardened_doc_rag.providers import make_provider, make_visual_describer
+from hardened_doc_rag.providers import make_provider, make_reranker, make_visual_describer
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
 from hardened_doc_rag.web import create_app_from_env
@@ -178,9 +178,11 @@ async def _run_eval(
     corpus_wide: bool,
     concurrency: int,
     use_judge: bool,
+    enable_rerank: bool = True,
     settings: AppSettings,
 ) -> str:
     provider = make_provider(settings)
+    reranker = make_reranker(settings) if enable_rerank else None
     judge = ModelProviderAnswerJudge(provider) if use_judge else None
     async with AsyncConnectionPool(
         conninfo=settings.database_url,
@@ -195,6 +197,7 @@ async def _run_eval(
                 provider,
                 profile=PROFILES[profile],
                 thresholds=settings.relevance_thresholds,
+                reranker=reranker,
             )
             if not schema_ready:
                 await corpus.ensure_ready()
@@ -259,6 +262,13 @@ def eval_cmd(
             help="Grade answer correctness against reference_answer via LLM-as-a-Judge.",
         ),
     ] = True,
+    rerank: Annotated[
+        bool,
+        typer.Option(
+            "--rerank/--no-rerank",
+            help="Use configured RERANK_MODEL for second-stage reranking (V3_HARDENED only).",
+        ),
+    ] = True,
     output: Annotated[
         pathlib.Path | None,
         typer.Option("--output", help="Optional Markdown file path to write results."),
@@ -288,6 +298,7 @@ def eval_cmd(
                 corpus_wide=corpus_wide,
                 concurrency=concurrency,
                 use_judge=judge,
+                enable_rerank=rerank,
                 settings=AppSettings(),
             )
         )

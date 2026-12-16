@@ -34,6 +34,7 @@ Corpus for Run 5: 24 real `finance` PDFs (~405 pages), 79 in-domain QAs (`text_o
 | R5 | 2026-12-16 | Corpus-wide (`doc_id=None`), `K=8` | `deepseek-v4.1-flash-1017` | `v1_naive` | 88.6% | 57.0% | 81.0% | 46.8% | 0.0% | 3 failed validations; p50 6.8s, p95 208.4s |
 | R5 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v2_hybrid_table` | 82.3% | 46.8% | 72.2% | 46.8% | 0.0% | 6 failed validations; RRF without reranker lost recall vs dense-only |
 | R5 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` | **92.4%** | **62.0%** | **89.9%** | **64.6%** | **100.0%** | **0 failed validations**, 3 healing retries; p50 7.2s, p95 19.9s |
+| R6 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` + `cohere/rerank-5-fast` | **98.7%** | **68.4%** | **94.9%** | 63.3% | **100.0%** | **+6.3 pp Page Recall, +6.4 pp Full-Page Recall, +5.0 pp Grounding**; 0 failed validations, 3 retries; rerank cost `$0.68 / 1k queries` |
 
 ---
 
@@ -73,12 +74,20 @@ Corpus for Run 5: 24 real `finance` PDFs (~405 pages), 79 in-domain QAs (`text_o
 ### 2.6 Guardrails Impact (`v3_hardened` vs. `v1_naive` / `v2_hybrid_table`)
 - Across R2–R4 corpus-wide runs, `v3_hardened` consistently led on Answer Correctness (**45.8%** text-only -> **66.7%** with VLM vs. **45.8%** / **33.3%** on `v1_naive` / `v2_hybrid_table` in R4), Citation Grounding (**95.8%** in R4), OOD Refusal (**100%** vs. **0%**), and **Self-Healing Retries** actively rescued answers that failed first-pass citation/schema validation (**0** failed validations in R4).
 
+### 2.7 Second-Stage Reranking (R6) & Bottleneck Shift
+- **Recall Ceiling Diagnostic:** On the 24-PDF finance corpus (79 in-domain QAs), the `v3_hardened` candidate pool (`Dense Top-32 U Lexical Top-32`, ~48.5 chunks/query) already contained **98.7%** Any-Page and **92.4%** Full-Page ground truth (`table_required`: **100.0%** in Top-32 vs **35.7–42.9%** in Top-8), with **0** ground-truth pages quarantined.
+- **OpenRouter Reranker A/B (79 QAs, Top-48.5 -> Top-8):**
+  - `cohere/rerank-5-fast`: **98.7%** Any@8, **68.4%** Full@8 (`table_required`: **78.6%**), p50 **858 ms**, **$0.68 / 1k queries**, tied with `cohere/rerank-5-pro` (**$1.45 / 1k queries**, p50 1,099 ms) at less than half the cost.
+  - `qwen/qwen3-reranker-8b` & `0.6b`: **97.5%** Any@8, **62.0%** Full@8 (+0.0 pp net over RRF due to regressions on `text_only` and `image_plus_text`), p50 2,002 ms / 1,053 ms, **$7.32 / 1k queries** (10.8x more expensive than `cohere/rerank-5-fast`).
+  - `nvidia/nemotron-3.5-rerank-8b`: 76/79 requests failed with HTTP 429 (`Model busy`).
+- **End-to-End R6 Finding (Bottleneck Shifted):** Wiring `cohere/rerank-5-fast` after the deterministic refusal gate lifted `Page Recall@8` (**92.4% -> 98.7%**), `Full-Page Recall@8` (**62.0% -> 68.4%**), and `Citation Grounding` (**89.9% -> 94.9%**) while preserving **100.0%** OOD Refusal and **0** failed validations. Yet `Answer Correctness` stayed within 1 QA of R5 (**63.3%** vs **64.6%**, 50/79 vs 51/79). With a **31.6 pp** gap between Citation Grounding (94.9%) and Answer Correctness (63.3%), the dominant limiter is no longer finding the right page; it is now chunk fidelity (table-footnote/unit binding, VLM chart accuracy) and generator/reasoning capacity.
+
 ---
 
 ## 3. Open RAG Backlog (Tracked as We Scale)
 
 - [x] **VLM Captioning for Chart/Figure Pages:** Implemented in R4 (`v3_hardened` ingest-time chart-to-Markdown-table extraction with `NO_VISUAL_DATA` sentinel and content-addressed disk cache; lifted Answer Correctness 45.8% -> 66.7%). Future follow-up: evaluate query-time vision fallback for ultra-dense charts if needed at scale.
 - [x] **Full-Page Recall@K Metric:** Added in R5 (`CaseEvalResult.full_page_recalled` / `ProfileEvalMetrics.full_page_recall_at_k`), exposing a 30.4 pp gap between Any-Page (92.4%) and Full-Page (62.0%) recall on 24 finance PDFs.
-- [ ] **Reranker (Top-20 -> Top-K):** Test cross-encoder / LLM reranking on the 24+ PDF finance corpus to close the 62.0% Full-Page Recall@8 gap and fix `v2_hybrid_table` RRF recall loss.
+- [x] **Reranker (Candidate Pool -> Top-K):** Implemented in R6 (`ChunkReranker` + `OpenRouterReranker` defaulting to `cohere/rerank-5-fast` after the refusal gate on `v3_hardened`; lifted Page Recall@8 92.4% -> 98.7%, Full-Page Recall@8 62.0% -> 68.4%, Citation Grounding 89.9% -> 94.9%, OOD Refusal 100.0%).
 - [ ] **Table-Footnote & Heading Breadcrumb Binding:** Attach hierarchical heading breadcrumbs and adjacent footnote/unit lines to `TableBlock` chunks, and evaluate row-group splitting with repeated headers for oversized tables.
 - [ ] **70,000-Page pgvector HNSW Filtering:** Evaluate `hnsw.iterative_scan = relaxed_order` or `(profile, domain)` partial HNSW indexes before scaling across all 8 domains.

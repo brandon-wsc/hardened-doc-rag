@@ -51,6 +51,7 @@ class ProfileConfig:
     enforce_refusal_gate: bool
     max_healing_retries: int
     enable_vlm_captioning: bool = False
+    enable_reranker: bool = False
     top_k: int = 8
     rrf_k: int = 60
     max_chunk_tokens: int = 512
@@ -85,6 +86,7 @@ PROFILES: Mapping[ProfileName, ProfileConfig] = {
         enforce_refusal_gate=True,
         max_healing_retries=2,
         enable_vlm_captioning=True,
+        enable_reranker=True,
     ),
 }
 
@@ -217,6 +219,7 @@ class ScoredChunk:
     rrf_score: float
     dense_rank: int | None = None
     lexical_rank: int | None = None
+    rerank_score: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,6 +465,34 @@ class PageVisualDescriber(Protocol):
         page_number: int,
     ) -> str:
         """Return structured Markdown for charts/figures on the page, or 'NO_VISUAL_DATA'."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class RerankResult:
+    """Single reranked candidate index and relevance score returned by a ChunkReranker."""
+
+    index: int
+    relevance_score: float
+
+
+@runtime_checkable
+class ChunkReranker(Protocol):
+    """Narrow adapter boundary for second-stage cross-encoder chunk reranking."""
+
+    @property
+    def model_id(self) -> str:
+        """Reranker model identifier."""
+        ...
+
+    async def rerank(
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        top_n: int,
+    ) -> list[RerankResult]:
+        """Score and rank candidate document texts for query, returning up to top_n results."""
         ...
 
 

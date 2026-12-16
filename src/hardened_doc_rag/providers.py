@@ -1,6 +1,6 @@
 """Native OpenAI-compatible ModelProvider adapter (works with OpenRouter and OpenAI).
 
-Zero OpenAI SDK wire types escape this module.
+Zero OpenAI SDK or httpx wire types escape this module.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import base64
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
+import httpx
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 
 from hardened_doc_rag.config import AppSettings
@@ -19,13 +20,16 @@ from hardened_doc_rag.types import (
     ModelCompletionDone,
     ModelStreamChunk,
     ModelTextDelta,
+    RerankResult,
     Vector,
 )
 
 __all__ = [
     "OpenAIModelProvider",
     "OpenAIVisionDescriber",
+    "OpenRouterReranker",
     "make_provider",
+    "make_reranker",
     "make_visual_describer",
 ]
 
@@ -285,4 +289,140 @@ def make_visual_describer(settings: AppSettings) -> OpenAIVisionDescriber | None
         api_key=settings.resolved_vlm_api_key,
         base_url=settings.resolved_vlm_base_url,
         vlm_model=settings.vlm_model,
+    )
+
+
+def _parse_rerank_item(item: Any, *, doc_count: int) -> RerankResult | None:
+    if not isinstance(item, dict):
+        return None
+    idx = item.get("index")
+    score = item.get("relevance_score")
+    if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < doc_count):
+        return None
+    if isinstance(score, bool) or not isinstance(score, int | float):
+        return None
+    return RerankResult(index=idx, relevance_score=float(score))
+
+
+def _parse_rerank_results(payload: Any, *, doc_count: int) -> list[RerankResult]:
+    if not isinstance(payload, dict):
+        return []
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list):
+        return []
+    parsed = [
+        res
+        for item in raw_results
+        if (res := _parse_rerank_item(item, doc_count=doc_count)) is not None
+    ]
+    parsed.sort(key=lambda r: r.relevance_score, reverse=True)
+    seen: set[int] = set()
+    deduped: list[RerankResult] = []
+    for res in parsed:
+        if res.index not in seen:
+            seen.add(res.index)
+            deduped.append(res)
+    return deduped
+
+
+class OpenRouterReranker:
+    """Narrow ChunkReranker backed by OpenRouter's /api/v1/rerank endpoint."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        rerank_model: str,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 3,
+        retry_base_seconds: float = 1.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        if not api_key:
+            raise ValueError("Rerank API key (RERANK_API_KEY or OPENAI_API_KEY) must be set")
+        if not rerank_model:
+            raise ValueError("RERANK_MODEL must be non-empty")
+        self._rerank_model = rerank_model
+        self._api_key = api_key
+        self._endpoint = f"{base_url.rstrip('/')}/rerank"
+        self._max_retries = max(0, max_retries)
+        self._retry_base_seconds = retry_base_seconds
+        self._client = httpx.AsyncClient(
+            timeout=timeout_seconds,
+            transport=transport,
+        )
+
+    @property
+    def model_id(self) -> str:
+        return self._rerank_model
+
+    async def rerank(
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        top_n: int,
+    ) -> list[RerankResult]:
+        """Post candidate documents to /rerank and return sorted, deduplicated RerankResults."""
+        if not documents or top_n <= 0:
+            return []
+
+        payload = {
+            "model": self._rerank_model,
+            "query": query,
+            "documents": list(documents),
+            "top_n": min(top_n, len(documents)),
+        }
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        response_json = await self._post_with_retry(payload, headers=headers)
+        return _parse_rerank_results(response_json, doc_count=len(documents))
+
+    async def _post_with_retry(
+        self,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str],
+    ) -> Any:
+        for attempt in range(self._max_retries + 1):
+            try:
+                resp = await self._client.post(self._endpoint, json=payload, headers=headers)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt >= self._max_retries:
+                    raise RuntimeError(f"Rerank transport failed: {exc}") from exc
+                await asyncio.sleep(self._retry_base_seconds * (2**attempt))
+                continue
+
+            if resp.status_code == 429 or resp.status_code >= 500:
+                if attempt >= self._max_retries:
+                    raise RuntimeError(
+                        f"Rerank request failed with HTTP {resp.status_code}: {resp.text[:200]}"
+                    )
+                await asyncio.sleep(self._retry_base_seconds * (2**attempt))
+                continue
+
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Rerank request rejected with HTTP {resp.status_code}: {resp.text[:200]}"
+                )
+
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise RuntimeError(f"Rerank response was not valid JSON: {exc}") from exc
+
+        raise RuntimeError("Rerank request exhausted retries")
+
+
+def make_reranker(settings: AppSettings) -> OpenRouterReranker | None:
+    """Build an OpenRouterReranker when RERANK_MODEL and an API key are configured."""
+    if not settings.rerank_model or not settings.resolved_rerank_api_key:
+        return None
+    return OpenRouterReranker(
+        api_key=settings.resolved_rerank_api_key,
+        base_url=settings.resolved_rerank_base_url,
+        rerank_model=settings.rerank_model,
     )
