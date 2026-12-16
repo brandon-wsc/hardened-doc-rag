@@ -76,7 +76,11 @@ async def _run_ingest(
     resolved_cache_dir = parse_cache_dir or (
         pathlib.Path(settings.parse_cache_dir) if settings.parse_cache_dir else None
     )
-    async with AsyncConnectionPool(conninfo=settings.database_url, open=False) as pool:
+    async with AsyncConnectionPool(
+        conninfo=settings.database_url,
+        open=False,
+        max_size=8,
+    ) as pool:
         corpus = Corpus(
             pool,
             provider,
@@ -178,7 +182,11 @@ async def _run_eval(
 ) -> str:
     provider = make_provider(settings)
     judge = ModelProviderAnswerJudge(provider) if use_judge else None
-    async with AsyncConnectionPool(conninfo=settings.database_url, open=False) as pool:
+    async with AsyncConnectionPool(
+        conninfo=settings.database_url,
+        open=False,
+        max_size=max(8, concurrency * 2),
+    ) as pool:
         engines: dict[ProfileName, QueryEngine] = {}
         schema_ready = False
         for profile in profiles:
