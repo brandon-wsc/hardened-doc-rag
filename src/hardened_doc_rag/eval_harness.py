@@ -52,6 +52,7 @@ __all__ = [
     "percentile",
     "render_comparison_markdown",
     "run_ab_benchmark",
+    "write_case_diagnostics_jsonl",
 ]
 
 
@@ -148,6 +149,15 @@ class CaseEvalResult:
     attempts_used: int
     latency_ms: float
     answer_correct: bool | None = None
+    answer_type: str = ""
+    question_type: str = ""
+    query: str = ""
+    expected_pages: tuple[tuple[str, int], ...] = ()
+    retrieved_pages: tuple[tuple[str, int], ...] = ()
+    cited_pages: tuple[tuple[str, int], ...] = ()
+    reference_answer: str = ""
+    candidate_answer: str = ""
+    judge_rationale: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +287,8 @@ def load_eval_cases_from_jsonl(
                 doc_id=DocId(doc_str) if doc_str else None,
                 expected_pages=_parse_expected_pages(row.get("expected_pages", []), doc_str),
                 reference_answer=str(row.get("reference_answer", "")),
+                answer_type=str(row.get("answer_type", "")),
+                question_type=str(row.get("question_type", "")),
                 is_out_of_domain=bool(row.get("is_out_of_domain", False)),
             )
         )
@@ -357,77 +369,86 @@ def _score_case(
     outcome: QueryOutcome,
     elapsed_ms: float,
     *,
-    answer_correct: bool | None = None,
+    verdict: JudgeVerdict | None = None,
 ) -> CaseEvalResult:
-    retrieved_pages = {(str(c.doc_id), c.page_number) for c in outcome.trace.chunks}
+    retrieved_page_set = {(str(c.doc_id), c.page_number) for c in outcome.trace.chunks}
+    retrieved_pages = tuple(sorted(retrieved_page_set))
     expected = set(case.expected_pages)
 
+    outcome_kind: Literal["answered", "refused", "failed"]
+    cited_pages: tuple[tuple[str, int], ...] = ()
     if isinstance(outcome, AnsweredOutcome):
-        cited_pages = {(c.doc_id, c.page_number) for c in outcome.answer.citations}
-        page_recalled = bool(expected & retrieved_pages) if expected else bool(retrieved_pages)
+        cited_page_set = {(c.doc_id, c.page_number) for c in outcome.answer.citations}
+        cited_pages = tuple(sorted(cited_page_set))
+        outcome_kind = "answered"
+        page_recalled = bool(expected & retrieved_page_set) if expected else bool(retrieved_page_set)
         full_page_recalled = (
-            expected.issubset(retrieved_pages) if expected else bool(retrieved_pages)
+            expected.issubset(retrieved_page_set) if expected else bool(retrieved_page_set)
         )
-        citation_grounded = bool(expected & cited_pages) if expected else bool(cited_pages)
-        return CaseEvalResult(
-            case_id=case.case_id,
-            is_out_of_domain=case.is_out_of_domain,
-            outcome_kind="answered",
-            page_recalled=page_recalled,
-            full_page_recalled=full_page_recalled,
-            citation_grounded=citation_grounded,
-            refused_correctly=False,
-            attempts_used=outcome.attempts_used,
-            latency_ms=elapsed_ms,
-            answer_correct=answer_correct,
-        )
+        citation_grounded = bool(expected & cited_page_set) if expected else bool(cited_page_set)
+        refused_correctly = False
+        attempts_used = outcome.attempts_used
+        candidate_answer = outcome.answer.answer
+    elif isinstance(outcome, RefusedOutcome):
+        outcome_kind = "refused"
+        page_recalled = bool(expected & retrieved_page_set) if expected else False
+        full_page_recalled = expected.issubset(retrieved_page_set) if expected else False
+        citation_grounded = False
+        refused_correctly = case.is_out_of_domain
+        attempts_used = 0
+        candidate_answer = outcome.refusal_message
+    elif isinstance(outcome, FailedOutcome):
+        outcome_kind = "failed"
+        page_recalled = bool(expected & retrieved_page_set) if expected else False
+        full_page_recalled = expected.issubset(retrieved_page_set) if expected else False
+        citation_grounded = False
+        refused_correctly = False
+        attempts_used = outcome.attempts_used
+        candidate_answer = outcome.error_message
+    else:
+        raise TypeError(f"Unsupported QueryOutcome type: {type(outcome).__name__}")
 
-    if isinstance(outcome, RefusedOutcome):
-        return CaseEvalResult(
-            case_id=case.case_id,
-            is_out_of_domain=case.is_out_of_domain,
-            outcome_kind="refused",
-            page_recalled=bool(expected & retrieved_pages) if expected else False,
-            full_page_recalled=expected.issubset(retrieved_pages) if expected else False,
-            citation_grounded=False,
-            refused_correctly=case.is_out_of_domain,
-            attempts_used=0,
-            latency_ms=elapsed_ms,
-            answer_correct=answer_correct,
-        )
-
-    if isinstance(outcome, FailedOutcome):
-        return CaseEvalResult(
-            case_id=case.case_id,
-            is_out_of_domain=case.is_out_of_domain,
-            outcome_kind="failed",
-            page_recalled=bool(expected & retrieved_pages) if expected else False,
-            full_page_recalled=expected.issubset(retrieved_pages) if expected else False,
-            citation_grounded=False,
-            refused_correctly=False,
-            attempts_used=outcome.attempts_used,
-            latency_ms=elapsed_ms,
-            answer_correct=answer_correct,
-        )
-
-    raise TypeError(f"Unsupported QueryOutcome type: {type(outcome).__name__}")
+    return CaseEvalResult(
+        case_id=case.case_id,
+        is_out_of_domain=case.is_out_of_domain,
+        outcome_kind=outcome_kind,
+        page_recalled=page_recalled,
+        full_page_recalled=full_page_recalled,
+        citation_grounded=citation_grounded,
+        refused_correctly=refused_correctly,
+        attempts_used=attempts_used,
+        latency_ms=elapsed_ms,
+        answer_correct=verdict.correct if verdict is not None else None,
+        answer_type=case.answer_type,
+        question_type=case.question_type,
+        query=case.query,
+        expected_pages=case.expected_pages,
+        retrieved_pages=retrieved_pages,
+        cited_pages=cited_pages,
+        reference_answer=case.reference_answer,
+        candidate_answer=candidate_answer,
+        judge_rationale=verdict.rationale if verdict is not None else "",
+    )
 
 
 async def _grade_outcome(
     case: EvalCase,
     outcome: QueryOutcome,
     judge: AnswerJudge | None,
-) -> bool | None:
+) -> JudgeVerdict | None:
     if judge is None or case.is_out_of_domain or not case.reference_answer.strip():
         return None
     if isinstance(outcome, AnsweredOutcome):
-        verdict = await judge.grade(
+        return await judge.grade(
             query=case.query,
             reference_answer=case.reference_answer,
             candidate_answer=outcome.answer.answer,
         )
-        return verdict.correct
-    return False
+    if isinstance(outcome, RefusedOutcome):
+        return JudgeVerdict(correct=False, rationale="outcome_refused")
+    if isinstance(outcome, FailedOutcome):
+        return JudgeVerdict(correct=False, rationale="outcome_failed")
+    raise TypeError(f"Unsupported QueryOutcome type: {type(outcome).__name__}")
 
 
 async def evaluate_profile(
@@ -461,8 +482,8 @@ async def evaluate_profile(
             started = perf_counter()
             outcome = await engine.ask(req).collect()
             elapsed_ms = (perf_counter() - started) * 1000.0
-            correct = await _grade_outcome(case, outcome, judge)
-        return _score_case(case, outcome, elapsed_ms, answer_correct=correct)
+            verdict = await _grade_outcome(case, outcome, judge)
+        return _score_case(case, outcome, elapsed_ms, verdict=verdict)
 
     results = list(await asyncio.gather(*(_run_case(case) for case in cases)))
 
@@ -578,3 +599,36 @@ def render_comparison_markdown(comparison: BenchmarkComparison) -> str:
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def write_case_diagnostics_jsonl(comparison: BenchmarkComparison, path: pathlib.Path) -> None:
+    """Write per-case diagnostic traces as JSONL (one row per profile and case)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[str] = []
+    for profile_metrics in comparison.profiles:
+        profile_name = profile_metrics.profile.value
+        for case_result in profile_metrics.results:
+            record = {
+                "profile": profile_name,
+                "case_id": case_result.case_id,
+                "is_out_of_domain": case_result.is_out_of_domain,
+                "answer_type": case_result.answer_type,
+                "question_type": case_result.question_type,
+                "outcome_kind": case_result.outcome_kind,
+                "page_recalled": case_result.page_recalled,
+                "full_page_recalled": case_result.full_page_recalled,
+                "citation_grounded": case_result.citation_grounded,
+                "refused_correctly": case_result.refused_correctly,
+                "answer_correct": case_result.answer_correct,
+                "judge_rationale": case_result.judge_rationale,
+                "attempts_used": case_result.attempts_used,
+                "latency_ms": case_result.latency_ms,
+                "expected_pages": [[doc, page] for doc, page in case_result.expected_pages],
+                "retrieved_pages": [[doc, page] for doc, page in case_result.retrieved_pages],
+                "cited_pages": [[doc, page] for doc, page in case_result.cited_pages],
+                "query": case_result.query,
+                "reference_answer": case_result.reference_answer,
+                "candidate_answer": case_result.candidate_answer,
+            }
+            rows.append(json.dumps(record, ensure_ascii=False))
+    path.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")

@@ -14,12 +14,14 @@ from psycopg_pool import AsyncConnectionPool
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
+    BenchmarkComparison,
     EvalCase,
     ModelProviderAnswerJudge,
     load_eval_cases_from_jsonl,
     load_unidoc_bench_finance,
     render_comparison_markdown,
     run_ab_benchmark,
+    write_case_diagnostics_jsonl,
 )
 from hardened_doc_rag.providers import make_provider, make_reranker, make_visual_describer
 from hardened_doc_rag.query_engine import QueryEngine
@@ -180,7 +182,7 @@ async def _run_eval(
     use_judge: bool,
     enable_rerank: bool = True,
     settings: AppSettings,
-) -> str:
+) -> BenchmarkComparison:
     provider = make_provider(settings)
     reranker = make_reranker(settings) if enable_rerank else None
     judge = ModelProviderAnswerJudge(provider) if use_judge else None
@@ -203,7 +205,7 @@ async def _run_eval(
                 await corpus.ensure_ready()
                 schema_ready = True
             engines[profile] = QueryEngine(corpus, provider)
-        comparison = await run_ab_benchmark(
+        return await run_ab_benchmark(
             cases,
             engines,
             dataset_name=dataset_name,
@@ -212,7 +214,6 @@ async def _run_eval(
             concurrency=concurrency,
             judge=judge,
         )
-    return render_comparison_markdown(comparison)
 
 
 @app.command(name="eval")
@@ -273,6 +274,13 @@ def eval_cmd(
         pathlib.Path | None,
         typer.Option("--output", help="Optional Markdown file path to write results."),
     ] = None,
+    cases_output: Annotated[
+        pathlib.Path | None,
+        typer.Option(
+            "--cases-output",
+            help="Optional JSONL file path to write per-case diagnostic traces.",
+        ),
+    ] = None,
 ) -> None:
     """Run reproducible V1/V2/V3 A/B evaluation and emit a Markdown comparison table."""
     try:
@@ -289,7 +297,7 @@ def eval_cmd(
             ds_path = pathlib.Path(dataset)
             cases = load_eval_cases_from_jsonl(ds_path, limit=limit)
             dataset_name = ds_path.name
-        markdown = asyncio.run(
+        comparison = asyncio.run(
             _run_eval(
                 cases,
                 profiles=parsed_profiles,
@@ -306,6 +314,9 @@ def eval_cmd(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    markdown = render_comparison_markdown(comparison)
+    if cases_output is not None:
+        write_case_diagnostics_jsonl(comparison, cases_output)
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(markdown, encoding="utf-8")
