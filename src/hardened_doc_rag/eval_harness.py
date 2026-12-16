@@ -1,8 +1,8 @@
 """Reproducible A/B evaluation harness comparing V1 (Naive), V2 (Hybrid+Table), and V3 (Hardened).
 
 Evaluates against Salesforce/UniDoc-Bench (finance subset) or local JSONL suites plus
-synthetic out-of-domain refusal queries, measuring Page Recall@K, Citation Grounding,
-Out-of-Domain Refusal Rate, Latency (p50/p95), and Self-Healing Retries.
+synthetic out-of-domain refusal queries, measuring Page Recall@K, Full-Page Recall@K,
+Citation Grounding, Out-of-Domain Refusal Rate, Latency (p50/p95), and Self-Healing Retries.
 """
 
 from __future__ import annotations
@@ -142,6 +142,7 @@ class CaseEvalResult:
     is_out_of_domain: bool
     outcome_kind: Literal["answered", "refused", "failed"]
     page_recalled: bool
+    full_page_recalled: bool
     citation_grounded: bool
     refused_correctly: bool
     attempts_used: int
@@ -157,6 +158,7 @@ class ProfileEvalMetrics:
     in_domain_count: int
     ood_count: int
     page_recall_at_k: float
+    full_page_recall_at_k: float
     citation_grounding_rate: float
     ood_refusal_rate: float
     failed_validation_count: int
@@ -363,12 +365,16 @@ def _score_case(
     if isinstance(outcome, AnsweredOutcome):
         cited_pages = {(c.doc_id, c.page_number) for c in outcome.answer.citations}
         page_recalled = bool(expected & retrieved_pages) if expected else bool(retrieved_pages)
+        full_page_recalled = (
+            expected.issubset(retrieved_pages) if expected else bool(retrieved_pages)
+        )
         citation_grounded = bool(expected & cited_pages) if expected else bool(cited_pages)
         return CaseEvalResult(
             case_id=case.case_id,
             is_out_of_domain=case.is_out_of_domain,
             outcome_kind="answered",
             page_recalled=page_recalled,
+            full_page_recalled=full_page_recalled,
             citation_grounded=citation_grounded,
             refused_correctly=False,
             attempts_used=outcome.attempts_used,
@@ -382,6 +388,7 @@ def _score_case(
             is_out_of_domain=case.is_out_of_domain,
             outcome_kind="refused",
             page_recalled=bool(expected & retrieved_pages) if expected else False,
+            full_page_recalled=expected.issubset(retrieved_pages) if expected else False,
             citation_grounded=False,
             refused_correctly=case.is_out_of_domain,
             attempts_used=0,
@@ -395,6 +402,7 @@ def _score_case(
             is_out_of_domain=case.is_out_of_domain,
             outcome_kind="failed",
             page_recalled=bool(expected & retrieved_pages) if expected else False,
+            full_page_recalled=expected.issubset(retrieved_pages) if expected else False,
             citation_grounded=False,
             refused_correctly=False,
             attempts_used=outcome.attempts_used,
@@ -466,6 +474,9 @@ async def evaluate_profile(
     page_recall = (
         sum(1 for r in in_domain if r.page_recalled) / len(in_domain) if in_domain else 0.0
     )
+    full_page_recall = (
+        sum(1 for r in in_domain if r.full_page_recalled) / len(in_domain) if in_domain else 0.0
+    )
     citation_grounding = (
         sum(1 for r in in_domain if r.citation_grounded) / len(in_domain) if in_domain else 0.0
     )
@@ -481,6 +492,7 @@ async def evaluate_profile(
         in_domain_count=len(in_domain),
         ood_count=len(ood),
         page_recall_at_k=page_recall,
+        full_page_recall_at_k=full_page_recall,
         citation_grounding_rate=citation_grounding,
         ood_refusal_rate=ood_refusal,
         failed_validation_count=failed_count,
@@ -530,14 +542,14 @@ def render_comparison_markdown(comparison: BenchmarkComparison) -> str:
     scope_label = "corpus-wide (all docs in domain)" if comparison.corpus_wide else "single-doc (filtered by doc_id)"
     has_correctness = any(m.answer_correctness_rate is not None for m in comparison.profiles)
     header = (
-        "| Profile | In-Domain | OOD | Page Recall@K | Citation Grounding | Answer Correctness | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |"
+        "| Profile | In-Domain | OOD | Page Recall@K | Full-Page Recall@K | Citation Grounding | Answer Correctness | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |"
         if has_correctness
-        else "| Profile | In-Domain | OOD | Page Recall@K | Citation Grounding | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |"
+        else "| Profile | In-Domain | OOD | Page Recall@K | Full-Page Recall@K | Citation Grounding | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |"
     )
     divider = (
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         if has_correctness
-        else "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        else "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     )
     lines = [
         "# Evaluation Comparison — `hardened-doc-rag`",
@@ -558,7 +570,8 @@ def render_comparison_markdown(comparison: BenchmarkComparison) -> str:
         )
         lines.append(
             f"| `{m.profile.value}` | {m.in_domain_count} | {m.ood_count} "
-            f"| {m.page_recall_at_k * 100:.1f}% | {m.citation_grounding_rate * 100:.1f}% |"
+            f"| {m.page_recall_at_k * 100:.1f}% | {m.full_page_recall_at_k * 100:.1f}% "
+            f"| {m.citation_grounding_rate * 100:.1f}% |"
             f"{correctness_cell}"
             f" {m.ood_refusal_rate * 100:.1f}% | {m.failed_validation_count} "
             f"| {m.total_healing_retries} | {m.p50_latency_ms:.1f} | {m.p95_latency_ms:.1f} |"
