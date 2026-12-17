@@ -123,6 +123,7 @@ class RefusalReason(StrEnum):
 
     NO_CANDIDATE_CHUNKS = "no_candidate_chunks"
     BELOW_RELEVANCE_THRESHOLD = "below_relevance_threshold"
+    LOW_RERANK_SCORE = "low_rerank_score"
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +236,7 @@ class RelevanceThresholds:
     min_dense_similarity: float = 0.38
     lexical_rescue_dense_floor: float = 0.22
     lexical_rescue_min_bm25: float = 0.28
+    min_rerank_score: float = 0.05
 
     def passes(self, max_dense_similarity: float, max_bm25_score: float) -> bool:
         passes_dense = max_dense_similarity >= self.min_dense_similarity
@@ -243,6 +245,9 @@ class RelevanceThresholds:
             and max_bm25_score >= self.lexical_rescue_min_bm25
         )
         return passes_dense or passes_lexical
+
+    def passes_rerank(self, max_rerank_score: float) -> bool:
+        return max_rerank_score >= self.min_rerank_score
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +261,7 @@ class RefusedRetrieval:
     top_rrf_score: float
     thresholds: RelevanceThresholds
     candidates_inspected: tuple[ScoredChunk, ...] = ()
+    max_rerank_score: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +285,12 @@ class GroundedEvidence:
             raise ValueError(
                 "GroundedEvidence invariant violated: retrieval scores below refusal thresholds"
             )
+        if not self.gate_bypassed:
+            rerank_scores = [c.rerank_score for c in self.chunks if c.rerank_score is not None]
+            if rerank_scores and not self.thresholds.passes_rerank(max(rerank_scores)):
+                raise ValueError(
+                    "GroundedEvidence invariant violated: rerank score below refusal threshold"
+                )
 
     @property
     def allowed_pages(self) -> frozenset[tuple[str, int]]:

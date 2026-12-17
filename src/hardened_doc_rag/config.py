@@ -63,6 +63,7 @@ class AppSettings(BaseSettings):
     min_dense_similarity: float = Field(default=0.38, ge=0.0, le=1.0)
     lexical_rescue_dense_floor: float = Field(default=0.22, ge=0.0, le=1.0)
     lexical_rescue_min_bm25: float = Field(default=0.28, ge=0.0)
+    min_rerank_score: float = Field(default=0.05, ge=0.0, le=1.0)
 
     @property
     def resolved_judge_api_key(self) -> str:
@@ -106,4 +107,5 @@ class AppSettings(BaseSettings):
             min_dense_similarity=self.min_dense_similarity,
             lexical_rescue_dense_floor=self.lexical_rescue_dense_floor,
             lexical_rescue_min_bm25=self.lexical_rescue_min_bm25,
+            min_rerank_score=self.min_rerank_score,
         )

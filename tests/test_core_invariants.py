@@ -21,6 +21,7 @@ from hardened_doc_rag.corpus import (
     compact_markdown_table,
     compute_sha256,
     deserialize_minhash,
+    evaluate_post_rerank_gate,
     evaluate_refusal_gate,
     has_image_placeholders,
     inspect_page,
@@ -62,6 +63,7 @@ def _sample_chunk(
     dense: float = 0.72,
     bm25: float = 0.30,
     rrf: float = 0.032,
+    rerank_score: float | None = None,
 ) -> ScoredChunk:
     return ScoredChunk(
         chunk_id=ChunkId(uuid4()),
@@ -73,6 +75,7 @@ def _sample_chunk(
         dense_similarity=dense,
         bm25_score=bm25,
         rrf_score=rrf,
+        rerank_score=rerank_score,
     )
 
 
@@ -363,6 +366,60 @@ class TestDeterministicRefusalGate:
                 thresholds=thresholds,
                 gate_bypassed=False,
             )
+
+    def test_grounded_evidence_type_rejects_sub_threshold_rerank_score(self) -> None:
+        thresholds = RelevanceThresholds(min_rerank_score=0.05)
+        chunk = _sample_chunk(dense=0.72, bm25=0.35, rerank_score=0.02)
+
+        with pytest.raises(
+            ValueError,
+            match="GroundedEvidence invariant violated: rerank score below refusal threshold",
+        ):
+            GroundedEvidence(
+                query="adjacent domain query",
+                chunks=(chunk,),
+                max_dense_similarity=0.72,
+                max_bm25_score=0.35,
+                top_rrf_score=0.032,
+                thresholds=thresholds,
+                gate_bypassed=False,
+            )
+
+    def test_post_rerank_gate_refuses_below_threshold_and_passes_at_floor(self) -> None:
+        thresholds = RelevanceThresholds(min_rerank_score=0.05)
+        base_chunk = _sample_chunk(dense=0.65, bm25=0.30)
+        base_decision = GroundedEvidence(
+            query="Cross-domain hard OOD query",
+            chunks=(base_chunk,),
+            max_dense_similarity=0.65,
+            max_bm25_score=0.30,
+            top_rrf_score=0.032,
+            thresholds=thresholds,
+        )
+
+        low_chunks = (
+            _sample_chunk(dense=0.65, bm25=0.30, rerank_score=0.0425),
+            _sample_chunk(dense=0.55, bm25=0.20, rerank_score=0.0110),
+        )
+        refused = evaluate_post_rerank_gate(base_decision, low_chunks, enforce_gate=True)
+        assert isinstance(refused, RefusedRetrieval)
+        assert refused.reason == RefusalReason.LOW_RERANK_SCORE
+        assert refused.max_rerank_score == pytest.approx(0.0425)
+        assert refused.candidates_inspected == low_chunks
+
+        at_floor = (_sample_chunk(dense=0.65, bm25=0.30, rerank_score=0.05),)
+        passed = evaluate_post_rerank_gate(base_decision, at_floor, enforce_gate=True)
+        assert isinstance(passed, GroundedEvidence)
+        assert passed.chunks == at_floor
+
+        bypassed = evaluate_post_rerank_gate(base_decision, low_chunks, enforce_gate=False)
+        assert isinstance(bypassed, GroundedEvidence)
+        assert bypassed.gate_bypassed is True
+
+        fallback = (_sample_chunk(dense=0.65, bm25=0.30, rerank_score=None),)
+        passed_fallback = evaluate_post_rerank_gate(base_decision, fallback, enforce_gate=True)
+        assert isinstance(passed_fallback, GroundedEvidence)
+        assert passed_fallback.chunks == fallback
 
 
 class TestCitedAnswerValidation:

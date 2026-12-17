@@ -634,6 +634,59 @@ class TestCorpusReranking:
         assert [c.content for c in decision.chunks] == ["chunk-0", "chunk-1"]
         assert all(c.rerank_score is None for c in decision.chunks)
 
+    async def test_post_rerank_refusal_short_circuits_before_adjacent_pages_vlm_and_llm(
+        self,
+    ) -> None:
+        rows = [
+            _sql_row(
+                doc_id="10k",
+                page=5,
+                content=f"{VISUAL_CONTENT_HEADING}\n\nRevenue chart",
+                dense=0.62,
+                bm25=0.35,
+                rrf=0.031,
+            ),
+            _sql_row(doc_id="10k", page=6, content="Adjacent text", dense=0.58, bm25=0.20, rrf=0.028),
+        ]
+        pool = _FakeDbPool(
+            rows,
+            adjacent_rows=[_adjacent_sql_row(doc_id="10k", page=4, content="p4-should-not-load")],
+        )
+        reranker = _FakeReranker(
+            [
+                RerankResult(index=0, relevance_score=0.03),
+                RerankResult(index=1, relevance_score=0.01),
+            ]
+        )
+        provider = _FakeProvider([])
+        store = _FakePageImageStore({("10k", 5): b"png-10k-5"})
+        reader = _FakeQueryVisualReader()
+        corpus = Corpus(
+            pool,
+            provider,
+            profile=PROFILES[ProfileName.V3_HARDENED],
+            reranker=reranker,
+        )
+        engine = QueryEngine(
+            corpus,
+            provider,
+            visual_reader=reader,
+            page_image_store=store,
+        )
+
+        outcome = await engine.ask(
+            QueryRequest(query="What is the FDA approval pathway for biologics?", top_k=2)
+        ).collect()
+
+        assert isinstance(outcome, RefusedOutcome)
+        assert outcome.reason == RefusalReason.LOW_RERANK_SCORE
+        assert "0.0300" in outcome.refusal_message
+        assert "0.05" in outcome.refusal_message
+        assert provider.stream_calls == 0
+        assert len(pool.captured_sql) == 1
+        assert reader.calls == []
+        assert store.requested == []
+
 
 class _FakePageImageStore:
     def __init__(
