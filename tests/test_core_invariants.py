@@ -239,6 +239,91 @@ class TestTablePreservingChunking:
         assert table_md in table_chunks[0].content
         assert "## Segment Results" in table_chunks[0].content
 
+    def test_table_binds_heading_breadcrumb_caption_units_and_footnotes(self) -> None:
+        rows = [f"| Arr {i} | {i * 10}% | {i * 5}% |" for i in range(1, 20)]
+        table_md = "\n".join(["| Arrangement | Year 1 | Year 2 |", "| --- | --- | --- |", *rows])
+        markdown = (
+            "# Annual Financial Review\n\n"
+            "## Exceptional Access\n\n"
+            "Table 3. Exceptional Access Under Fund Arrangements\n\n"
+            "(In percent of quota at approval, unless otherwise indicated)\n\n"
+            f"{table_md}\n\n"
+            "Sources: Executive Board documents.\n\n"
+            "1/ Reflects amounts and duration agreed at approval.\n\n"
+            "Unrelated next paragraph."
+        )
+        page = CleanedPage(
+            staging_id=StagingId(uuid4()),
+            doc_id=DocId("3331210"),
+            domain=DomainId("finance"),
+            page_number=22,
+            file_sha256=compute_sha256(b"file"),
+            content_sha256=compute_sha256(markdown.encode("utf-8")),
+            markdown=markdown,
+        )
+
+        chunks = chunk_preserving_tables(page, max_tokens=40, prose_overlap_tokens=5)
+        table_chunks = [c for c in chunks if c.has_table]
+
+        assert len(table_chunks) == 1
+        content = table_chunks[0].content
+        assert "# Annual Financial Review" in content
+        assert "## Exceptional Access" in content
+        assert "Table 3. Exceptional Access Under Fund Arrangements" in content
+        assert "(In percent of quota at approval, unless otherwise indicated)" in content
+        assert table_md in content
+        assert "Sources: Executive Board documents." in content
+        assert "1/ Reflects amounts and duration agreed at approval." in content
+        assert "Unrelated next paragraph." not in content
+
+    def test_heading_breadcrumb_pops_sibling_headings(self) -> None:
+        markdown = (
+            "# Report\n\n"
+            "## Section A\n\n"
+            "Alpha section detailed narrative filling the first chunk budget completely.\n\n"
+            "## Section B\n\n"
+            "Beta text."
+        )
+        page = CleanedPage(
+            staging_id=StagingId(uuid4()),
+            doc_id=DocId("doc_h"),
+            domain=DomainId("finance"),
+            page_number=1,
+            file_sha256=compute_sha256(b"file"),
+            content_sha256=compute_sha256(markdown.encode("utf-8")),
+            markdown=markdown,
+        )
+
+        chunks = chunk_preserving_tables(page, max_tokens=12, prose_overlap_tokens=0)
+        beta_chunks = [c for c in chunks if "Beta text." in c.content]
+        assert len(beta_chunks) == 1
+        assert "# Report" in beta_chunks[0].content
+        assert "## Section B" in beta_chunks[0].content
+        assert "## Section A" not in beta_chunks[0].content
+
+    def test_short_sibling_headings_pack_without_over_fragmenting(self) -> None:
+        markdown = (
+            "# Report\n\n"
+            "## Section A\n\n"
+            "Short alpha.\n\n"
+            "## Section B\n\n"
+            "Short beta."
+        )
+        page = CleanedPage(
+            staging_id=StagingId(uuid4()),
+            doc_id=DocId("doc_pack"),
+            domain=DomainId("finance"),
+            page_number=1,
+            file_sha256=compute_sha256(b"file"),
+            content_sha256=compute_sha256(markdown.encode("utf-8")),
+            markdown=markdown,
+        )
+
+        chunks = chunk_preserving_tables(page, max_tokens=512, prose_overlap_tokens=0)
+        assert len(chunks) == 1
+        assert "## Section A" in chunks[0].content
+        assert "## Section B" in chunks[0].content
+
 
 class TestDeterministicRefusalGate:
     def test_low_dense_and_low_bm25_short_circuits_before_llm(self) -> None:

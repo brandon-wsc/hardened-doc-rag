@@ -471,6 +471,99 @@ def _split_prose_text(text: str, max_tokens: int, overlap_tokens: int) -> list[s
     return [" ".join(words[i : i + max_tokens]) for i in range(0, len(words), step)]
 
 
+_TABLE_CAPTION_RE = re.compile(
+    r"^(?:"
+    r"(?:table|schedule|exhibit|appendix|panel|statement|summary)\b"
+    r"|\((?:in\s+|as\s+of\s+|rupees\b|usd\b|\$|€|£|%|millions?\b|thousands?\b|billions?\b)"
+    r"|for\s+the\s+(?:year|half\s+year|six\s+months|quarter|period)\s+ended\b"
+    r")",
+    re.IGNORECASE,
+)
+_TABLE_FOOTNOTE_RE = re.compile(
+    r"^(?:"
+    r"(?:sources?|notes?|footnotes?)\s*[:.]"
+    r"|\d+/\s+"
+    r"|\[\d+\]\s+"
+    r"|[*†‡§]\s+"
+    r"|-\s*\d+\.\d+\s+"
+    r"|\([a-z]\)\s+"
+    r"|[a-z]\)\s+"
+    r")",
+    re.IGNORECASE,
+)
+_MAX_TABLE_CAPTION_TOKENS = 80
+_MAX_TABLE_CAPTION_BLOCKS = 3
+_MAX_TABLE_FOOTNOTE_TOKENS = 220
+
+
+def _is_table_caption_block(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or _estimate_tokens(stripped) > _MAX_TABLE_CAPTION_TOKENS:
+        return False
+    first_line = stripped.splitlines()[0].strip()
+    return bool(_TABLE_CAPTION_RE.match(first_line))
+
+
+def _is_table_footnote_block(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    first_line = stripped.splitlines()[0].strip()
+    return bool(_TABLE_FOOTNOTE_RE.match(first_line))
+
+
+def _bind_table_context(blocks: Sequence[MarkdownBlock]) -> list[MarkdownBlock]:
+    """Attach adjacent caption/unit prefixes and footnote/source suffixes to TableBlocks."""
+    out: list[MarkdownBlock] = []
+    idx = 0
+    total = len(blocks)
+
+    while idx < total:
+        block = blocks[idx]
+        if not isinstance(block, TableBlock):
+            out.append(block)
+            idx += 1
+            continue
+
+        captions: list[str] = []
+        caption_tokens = 0
+        while (
+            out
+            and len(captions) < _MAX_TABLE_CAPTION_BLOCKS
+            and isinstance(out[-1], ProseBlock)
+            and _is_table_caption_block(out[-1].raw_markdown)
+        ):
+            cand_tokens = _estimate_tokens(out[-1].raw_markdown)
+            if caption_tokens + cand_tokens > _MAX_TABLE_CAPTION_TOKENS:
+                break
+            captions.append(out.pop().raw_markdown)
+            caption_tokens += cand_tokens
+        captions.reverse()
+
+        footnotes: list[str] = []
+        footnote_tokens = 0
+        look = idx + 1
+        while look < total and isinstance(blocks[look], ProseBlock):
+            cand_text = blocks[look].raw_markdown
+            if not _is_table_footnote_block(cand_text):
+                break
+            cand_tokens = _estimate_tokens(cand_text)
+            if footnote_tokens + cand_tokens > _MAX_TABLE_FOOTNOTE_TOKENS:
+                break
+            footnotes.append(cand_text)
+            footnote_tokens += cand_tokens
+            look += 1
+
+        if captions or footnotes:
+            combined = "\n\n".join([*captions, block.raw_markdown, *footnotes])
+            out.append(TableBlock(raw_markdown=combined))
+        else:
+            out.append(block)
+        idx = look
+
+    return out
+
+
 class _ChunkAccumulator:
     """Internal stateful packer for chunk_preserving_tables."""
 
@@ -481,7 +574,21 @@ class _ChunkAccumulator:
         self._parts: list[str] = []
         self._tokens = 0
         self._has_table = False
-        self.active_heading: str | None = None
+        self._heading_stack: list[tuple[int, str]] = []
+        self._pending_headings: list[str] = []
+
+    def set_heading(self, level: int, raw_markdown: str) -> None:
+        while self._heading_stack and self._heading_stack[-1][0] >= level:
+            self._heading_stack.pop()
+        self._heading_stack.append((level, raw_markdown))
+        if self._parts:
+            self._pending_headings.append(raw_markdown)
+
+    @property
+    def heading_breadcrumb(self) -> str | None:
+        if not self._heading_stack:
+            return None
+        return "\n".join(text for _, text in self._heading_stack)
 
     def emit(self, content: str, *, has_table: bool, oversized: bool = False) -> None:
         cleaned = content.strip()
@@ -507,14 +614,24 @@ class _ChunkAccumulator:
             self._parts.clear()
             self._tokens = 0
             self._has_table = False
+        self._pending_headings.clear()
 
     def _append_unit(self, text: str, *, is_table: bool) -> None:
         unit_tokens = _estimate_tokens(text)
-        if self._parts and self._tokens + unit_tokens > self._max_tokens:
+        pending_text = "\n".join(self._pending_headings) if self._pending_headings else ""
+        pending_tokens = _estimate_tokens(pending_text) if pending_text else 0
+        if self._parts and self._tokens + pending_tokens + unit_tokens > self._max_tokens:
             self.flush()
-        if not self._parts and self.active_heading:
-            self._parts.append(self.active_heading)
-            self._tokens = _estimate_tokens(self.active_heading)
+        if not self._parts:
+            breadcrumb = self.heading_breadcrumb
+            if breadcrumb:
+                self._parts.append(breadcrumb)
+                self._tokens = _estimate_tokens(breadcrumb)
+            self._pending_headings.clear()
+        elif pending_text:
+            self._parts.append(pending_text)
+            self._tokens += pending_tokens
+            self._pending_headings.clear()
         self._parts.append(text)
         self._tokens += unit_tokens
         self._has_table = self._has_table or is_table
@@ -522,7 +639,8 @@ class _ChunkAccumulator:
     def add_table(self, table_md: str) -> None:
         if _estimate_tokens(table_md) > self._max_tokens:
             self.flush()
-            prefix = f"{self.active_heading}\n\n" if self.active_heading else ""
+            breadcrumb = self.heading_breadcrumb
+            prefix = f"{breadcrumb}\n\n" if breadcrumb else ""
             self.emit(f"{prefix}{table_md}", has_table=True, oversized=True)
             return
         self._append_unit(table_md, is_table=True)
@@ -540,17 +658,17 @@ def chunk_preserving_tables(
 ) -> list[VerifiedChunk]:
     """Pack Markdown blocks into VerifiedChunks while keeping every TableBlock intact."""
     acc = _ChunkAccumulator(page, max_tokens=max_tokens)
-    for block in parse_markdown_blocks(page.markdown):
+    for block in _bind_table_context(parse_markdown_blocks(page.markdown)):
         if isinstance(block, HeadingBlock):
-            acc.active_heading = block.raw_markdown
+            acc.set_heading(block.level, block.raw_markdown)
         elif isinstance(block, TableBlock):
             acc.add_table(block.raw_markdown)
         else:
             acc.add_prose(block.raw_markdown, overlap_tokens=prose_overlap_tokens)
 
     acc.flush()
-    if not acc.chunks and acc.active_heading:
-        acc.emit(acc.active_heading, has_table=False)
+    if not acc.chunks and acc.heading_breadcrumb:
+        acc.emit(acc.heading_breadcrumb, has_table=False)
     return acc.chunks
 
 

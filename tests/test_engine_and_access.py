@@ -161,6 +161,32 @@ class TestStrictJsonSchema:
         assert citation_def["additionalProperties"] is False
         assert set(citation_def["required"]) == set(citation_def["properties"].keys())
 
+    def test_strict_schema_strips_unsupported_validation_keywords(self) -> None:
+        strict = _ensure_strict_schema(CitedAnswer.model_json_schema())
+        forbidden = {
+            "minLength",
+            "maxLength",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "minItems",
+            "maxItems",
+            "pattern",
+            "format",
+        }
+
+        def _walk(node: object) -> None:
+            if isinstance(node, dict):
+                assert forbidden.isdisjoint(node.keys()), f"Found forbidden keys: {forbidden & set(node.keys())}"
+                for v in node.values():
+                    _walk(v)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk(item)
+
+        _walk(strict)
+
 
 class TestQueryEngine:
     async def test_refused_retrieval_never_calls_llm(self) -> None:
