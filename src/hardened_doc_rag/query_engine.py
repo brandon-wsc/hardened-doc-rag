@@ -377,6 +377,17 @@ def _format_refusal_message(reason: RefusalReason, decision: RefusedRetrieval) -
             "I cannot answer this question because no matching passages were found in the indexed "
             "documents for your selected filters."
         )
+    if reason == RefusalReason.LOW_RERANK_SCORE:
+        score_str = (
+            f"{decision.max_rerank_score:.4f}"
+            if decision.max_rerank_score is not None
+            else "n/a"
+        )
+        return (
+            "I cannot answer this question from the indexed documents because the retrieved "
+            f"passages fell below the cross-encoder relevance threshold (rerank score {score_str} "
+            f"< {decision.thresholds.min_rerank_score:.2f})."
+        )
     return (
         "I cannot answer this question from the indexed documents — the retrieved passages fell "
         f"below the relevance threshold (dense similarity {decision.max_dense_similarity:.2f} < "

@@ -73,6 +73,7 @@ __all__ = [
     "compact_markdown_table",
     "compute_sha256",
     "deserialize_minhash",
+    "evaluate_post_rerank_gate",
     "evaluate_refusal_gate",
     "has_image_placeholders",
     "inspect_page",
@@ -881,6 +882,42 @@ def evaluate_refusal_gate(
     )
 
 
+def evaluate_post_rerank_gate(
+    decision: GroundedEvidence,
+    reranked_chunks: Sequence[ScoredChunk],
+    *,
+    enforce_gate: bool = True,
+) -> RetrievalDecision:
+    """Second-stage deterministic refusal gate using cross-encoder rerank scores."""
+    rerank_scores = [c.rerank_score for c in reranked_chunks if c.rerank_score is not None]
+    if (
+        rerank_scores
+        and enforce_gate
+        and not decision.gate_bypassed
+        and not decision.thresholds.passes_rerank(max(rerank_scores))
+    ):
+        return RefusedRetrieval(
+            query=decision.query,
+            reason=RefusalReason.LOW_RERANK_SCORE,
+            max_dense_similarity=decision.max_dense_similarity,
+            max_bm25_score=decision.max_bm25_score,
+            top_rrf_score=decision.top_rrf_score,
+            max_rerank_score=max(rerank_scores),
+            thresholds=decision.thresholds,
+            candidates_inspected=tuple(reranked_chunks),
+        )
+
+    return GroundedEvidence(
+        query=decision.query,
+        chunks=tuple(reranked_chunks),
+        max_dense_similarity=decision.max_dense_similarity,
+        max_bm25_score=decision.max_bm25_score,
+        top_rrf_score=decision.top_rrf_score,
+        thresholds=decision.thresholds,
+        gate_bypassed=decision.gate_bypassed or not enforce_gate,
+    )
+
+
 def select_adjacent_page_targets(
     chunks: Sequence[ScoredChunk],
 ) -> tuple[DocId, tuple[int, ...]] | None:
@@ -1644,7 +1681,10 @@ class Corpus:
             return decision
         candidate_pool = decision.chunks
         if should_rerank:
-            decision = await self._rerank_evidence(decision, limit=limit)
+            reranked_decision = await self._rerank_evidence(decision, limit=limit)
+            if isinstance(reranked_decision, RefusedRetrieval):
+                return reranked_decision
+            decision = reranked_decision
         return await self._expand_adjacent_pages(
             decision,
             candidate_pool=candidate_pool,
@@ -1656,7 +1696,7 @@ class Corpus:
         decision: GroundedEvidence,
         *,
         limit: int,
-    ) -> GroundedEvidence:
+    ) -> RetrievalDecision:
         assert self._reranker is not None
         try:
             results = await self._reranker.rerank(
@@ -1677,14 +1717,10 @@ class Corpus:
                 )
 
         final_chunks = tuple(reranked[:limit]) if reranked else decision.chunks[:limit]
-        return GroundedEvidence(
-            query=decision.query,
-            chunks=final_chunks,
-            max_dense_similarity=decision.max_dense_similarity,
-            max_bm25_score=decision.max_bm25_score,
-            top_rrf_score=decision.top_rrf_score,
-            thresholds=decision.thresholds,
-            gate_bypassed=decision.gate_bypassed,
+        return evaluate_post_rerank_gate(
+            decision,
+            final_chunks,
+            enforce_gate=self._profile.enforce_refusal_gate,
         )
 
     async def _fetch_adjacent_page_chunks(
