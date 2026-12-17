@@ -199,6 +199,8 @@ FROM document_chunks
 WHERE profile = %s
   AND doc_id = %s
   AND page_number = ANY(%s)
+  AND (%s::text IS NULL OR domain = %s)
+  AND (%s::boolean IS NULL OR has_table = %s)
 ORDER BY page_number ASC, chunk_index ASC;
 """
 
@@ -1515,7 +1517,11 @@ class Corpus:
         candidate_pool = decision.chunks
         if should_rerank:
             decision = await self._rerank_evidence(decision, limit=limit)
-        return await self._expand_adjacent_pages(decision, candidate_pool=candidate_pool)
+        return await self._expand_adjacent_pages(
+            decision,
+            candidate_pool=candidate_pool,
+            filters=filters,
+        )
 
     async def _rerank_evidence(
         self,
@@ -1559,12 +1565,23 @@ class Corpus:
         missing_pages: list[int],
         page_rank: dict[int, int],
         seen_ids: set[ChunkId],
+        *,
+        filters: SearchFilter,
     ) -> list[ScoredChunk]:
+        domain_val = str(filters.domain) if filters.domain is not None else None
         try:
             async with self._pool.connection() as conn, conn.cursor() as cur:
                 await cur.execute(
                     _ADJACENT_PAGES_SQL,
-                    (self._profile.name.value, str(dominant_doc_id), missing_pages),
+                    (
+                        self._profile.name.value,
+                        str(dominant_doc_id),
+                        missing_pages,
+                        domain_val,
+                        domain_val,
+                        filters.has_table,
+                        filters.has_table,
+                    ),
                 )
                 rows = await cur.fetchall()
         except Exception:
@@ -1602,6 +1619,7 @@ class Corpus:
         decision: GroundedEvidence,
         *,
         candidate_pool: Sequence[ScoredChunk],
+        filters: SearchFilter,
     ) -> GroundedEvidence:
         if (
             not self._profile.enable_adjacent_page_expansion
@@ -1641,7 +1659,11 @@ class Corpus:
         missing_pages = [page for page in adjacent_pages if page not in covered_pages]
         if missing_pages and len(added) < max_added:
             db_chunks = await self._fetch_adjacent_page_chunks(
-                dominant_doc_id, missing_pages, page_rank, seen_ids
+                dominant_doc_id,
+                missing_pages,
+                page_rank,
+                seen_ids,
+                filters=filters,
             )
             for chunk in db_chunks:
                 if len(added) >= max_added:

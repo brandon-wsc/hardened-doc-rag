@@ -180,35 +180,35 @@ class QueryEngine:
         ):
             return ""
 
-        target_pages: list[tuple[str, int]] = []
-        seen: set[tuple[str, int]] = set()
-        for chunk in decision.chunks:
-            key = (str(chunk.doc_id), chunk.page_number)
-            if key in seen:
-                continue
-            if (
-                VISUAL_CONTENT_HEADING not in chunk.content
-                and not self._page_image_store.has_visual_elements(*key)
-            ):
-                continue
-            seen.add(key)
-            target_pages.append(key)
-            if len(target_pages) >= self._max_visual_pages:
-                break
-
-        if not target_pages:
-            return ""
-
-        loaded_pages: list[tuple[str, int, bytes]] = []
-        for doc_id, page_number in target_pages:
-            png_bytes = self._page_image_store.load_page_png(doc_id, page_number)
-            if png_bytes is not None:
-                loaded_pages.append((doc_id, page_number, png_bytes))
-
-        if not loaded_pages:
-            return ""
-
         try:
+            target_pages: list[tuple[str, int]] = []
+            seen: set[tuple[str, int]] = set()
+            for chunk in decision.chunks:
+                key = (str(chunk.doc_id), chunk.page_number)
+                if key in seen:
+                    continue
+                if (
+                    VISUAL_CONTENT_HEADING not in chunk.content
+                    and not self._page_image_store.has_visual_elements(*key)
+                ):
+                    continue
+                seen.add(key)
+                target_pages.append(key)
+                if len(target_pages) >= self._max_visual_pages:
+                    break
+
+            if not target_pages:
+                return ""
+
+            loaded_pages: list[tuple[str, int, bytes]] = []
+            for doc_id, page_number in target_pages:
+                png_bytes = self._page_image_store.load_page_png(doc_id, page_number)
+                if png_bytes is not None:
+                    loaded_pages.append((doc_id, page_number, png_bytes))
+
+            if not loaded_pages:
+                return ""
+
             return (
                 await self._visual_reader.read_visual_pages(
                     query=decision.query,

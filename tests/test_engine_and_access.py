@@ -977,12 +977,45 @@ class TestAdjacentPageExpansion:
         assert decision.chunks[4].bm25_score == 0.0
         assert decision.chunks[4].rrf_score == 0.0
         assert len(pool.captured_sql) == 2
-        assert pool.captured_params[1] == ("v3_hardened", "10k", [6, 7, 9])
+        assert pool.captured_params[1] == (
+            "v3_hardened",
+            "10k",
+            [6, 7, 9],
+            None,
+            None,
+            None,
+            None,
+        )
         assert decision.max_dense_similarity == 0.84
         assert decision.max_bm25_score == 0.50
         assert decision.top_rrf_score == 0.033
         assert decision.thresholds == thresholds
         assert decision.gate_bypassed is False
+
+    async def test_adjacent_page_expansion_enforces_search_filters(self) -> None:
+        rows = [_sql_row(doc_id="10k", page=5, content="p5-table", dense=0.84, bm25=0.50, rrf=0.033)]
+        pool = _FakeDbPool(rows, adjacent_rows=[_adjacent_sql_row(doc_id="10k", page=6, content="p6-table")])
+        corpus = Corpus(
+            pool,
+            _FakeProvider([]),
+            thresholds=RelevanceThresholds(),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+        )
+        decision = await corpus.retrieve(
+            "Revenue table",
+            filters=SearchFilter(domain=DomainId("finance"), has_table=True),
+            top_k=2,
+        )
+        assert isinstance(decision, GroundedEvidence)
+        assert pool.captured_params[1] == (
+            "v3_hardened",
+            "10k",
+            [4, 6],
+            "finance",
+            "finance",
+            True,
+            True,
+        )
 
     async def test_never_expands_on_refused_or_v2_hybrid_table(self) -> None:
         ood_rows = [
