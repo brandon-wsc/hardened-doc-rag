@@ -16,14 +16,18 @@ from hardened_doc_rag.cli import load_pdf_sources, parse_profile_list
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
     SYNTHETIC_OOD_CASES,
+    BenchmarkComparison,
+    CaseEvalResult,
     EvalCase,
     JudgeVerdict,
     ModelProviderAnswerJudge,
+    ProfileEvalMetrics,
     _parse_gt_image_paths,
     load_eval_cases_from_jsonl,
     percentile,
     render_comparison_markdown,
     run_ab_benchmark,
+    write_case_diagnostics_jsonl,
 )
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
@@ -422,6 +426,119 @@ class TestEvalHarness:
         assert verdict.correct is True
         assert verdict.rationale == "Exact numerical match."
 
+    async def test_case_diagnostics_capture_and_jsonl_roundtrip(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        class _StaticJudge:
+            async def grade(
+                self,
+                *,
+                query: str,
+                reference_answer: str,
+                candidate_answer: str,
+            ) -> JudgeVerdict:
+                _ = (query, reference_answer)
+                return JudgeVerdict(
+                    correct=("31.4%" in candidate_answer),
+                    rationale="matched figure",
+                )
+
+        cases = [
+            EvalCase(
+                case_id="fin_answered",
+                query="What was Cloud operating margin?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+                reference_answer="Cloud operating margin was 31.4%.",
+                answer_type="extractive",
+                question_type="table",
+            ),
+            EvalCase(
+                case_id="fin_refused",
+                query="How does sourdough affect Q4 margin?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 4),),
+                reference_answer="Not applicable to Q4 margin.",
+                answer_type="abstractive",
+                question_type="text",
+                is_out_of_domain=False,
+            ),
+        ]
+        corpus = _ProfileFakeCorpus(ProfileName.V3_HARDENED, refuse_ood=True)
+        engine = QueryEngine(cast(Corpus, corpus), _EvalProvider())
+
+        comparison = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: engine},
+            dataset_name="finance-diag",
+            top_k=5,
+            judge=_StaticJudge(),
+        )
+        answered, refused = comparison.profiles[0].results
+
+        assert answered.outcome_kind == "answered"
+        assert answered.answer_type == "extractive"
+        assert answered.question_type == "table"
+        assert answered.query == "What was Cloud operating margin?"
+        assert answered.expected_pages == (("fin_10k", 3),)
+        assert answered.retrieved_pages == (("fin_10k", 3),)
+        assert answered.cited_pages == (("fin_10k", 3),)
+        assert answered.reference_answer == "Cloud operating margin was 31.4%."
+        assert answered.candidate_answer == "Cloud segment operating margin was 31.4%."
+        assert answered.answer_correct is True
+        assert answered.judge_rationale == "matched figure"
+
+        assert refused.outcome_kind == "refused"
+        assert refused.answer_type == "abstractive"
+        assert refused.question_type == "text"
+        assert refused.retrieved_pages == ()
+        assert refused.cited_pages == ()
+        assert refused.reference_answer == "Not applicable to Q4 margin."
+        assert refused.candidate_answer != ""
+        assert refused.answer_correct is False
+        assert refused.judge_rationale == "outcome_refused"
+
+        out_jsonl = tmp_path / "diag" / "cases.jsonl"
+        write_case_diagnostics_jsonl(comparison, out_jsonl)
+        lines = out_jsonl.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2
+
+        expected_keys = {
+            "profile",
+            "case_id",
+            "is_out_of_domain",
+            "answer_type",
+            "question_type",
+            "outcome_kind",
+            "page_recalled",
+            "full_page_recalled",
+            "citation_grounded",
+            "refused_correctly",
+            "answer_correct",
+            "judge_rationale",
+            "attempts_used",
+            "latency_ms",
+            "expected_pages",
+            "retrieved_pages",
+            "cited_pages",
+            "query",
+            "reference_answer",
+            "candidate_answer",
+        }
+        rows = [json.loads(line) for line in lines]
+        assert set(rows[0].keys()) == expected_keys
+        assert set(rows[1].keys()) == expected_keys
+        assert rows[0]["profile"] == "v3_hardened"
+        assert rows[0]["case_id"] == "fin_answered"
+        assert rows[0]["expected_pages"] == [["fin_10k", 3]]
+        assert rows[0]["retrieved_pages"] == [["fin_10k", 3]]
+        assert rows[0]["cited_pages"] == [["fin_10k", 3]]
+        assert rows[0]["judge_rationale"] == "matched figure"
+        assert rows[1]["case_id"] == "fin_refused"
+        assert rows[1]["answer_correct"] is False
+        assert rows[1]["judge_rationale"] == "outcome_refused"
+        assert rows[1]["cited_pages"] == []
+
 
 class TestEvalCli:
     def test_load_pdf_sources_skips_macos_appledouble_files(self, tmp_path: pathlib.Path) -> None:
@@ -445,7 +562,7 @@ class TestEvalCli:
         assert result.exit_code == 1
         assert "Eval dataset file not found" in result.output
 
-    def test_cli_eval_writes_markdown_output_file(
+    def test_cli_eval_writes_markdown_and_cases_output_files(
         self,
         tmp_path: pathlib.Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -453,16 +570,78 @@ class TestEvalCli:
         ds = tmp_path / "mini.jsonl"
         ds.write_text(json.dumps({"query": "What was Cloud margin?"}) + "\n", encoding="utf-8")
         out_md = tmp_path / "out" / "results.md"
+        out_cases = tmp_path / "out" / "cases.jsonl"
 
-        async def _fake_run_eval(*args: Any, **kwargs: Any) -> str:
+        fake_comparison = BenchmarkComparison(
+            dataset_name="mini.jsonl",
+            top_k=5,
+            generated_at_utc="2026-01-01T00:00:00+00:00",
+            profiles=(
+                ProfileEvalMetrics(
+                    profile=ProfileName.V3_HARDENED,
+                    in_domain_count=1,
+                    ood_count=0,
+                    page_recall_at_k=1.0,
+                    full_page_recall_at_k=1.0,
+                    citation_grounding_rate=1.0,
+                    ood_refusal_rate=0.0,
+                    failed_validation_count=0,
+                    total_healing_retries=0,
+                    p50_latency_ms=12.0,
+                    p95_latency_ms=12.0,
+                    results=(
+                        CaseEvalResult(
+                            case_id="case_1",
+                            is_out_of_domain=False,
+                            outcome_kind="answered",
+                            page_recalled=True,
+                            full_page_recalled=True,
+                            citation_grounded=True,
+                            refused_correctly=False,
+                            attempts_used=1,
+                            latency_ms=12.0,
+                            answer_correct=True,
+                            answer_type="extractive",
+                            question_type="table",
+                            query="What was Cloud margin?",
+                            expected_pages=(("fin_10k", 3),),
+                            retrieved_pages=(("fin_10k", 3),),
+                            cited_pages=(("fin_10k", 3),),
+                            reference_answer="31.4%",
+                            candidate_answer="Cloud margin was 31.4%.",
+                            judge_rationale="exact match",
+                        ),
+                    ),
+                    answer_correctness_rate=1.0,
+                ),
+            ),
+        )
+
+        async def _fake_run_eval(*args: Any, **kwargs: Any) -> BenchmarkComparison:
             _ = (args, kwargs)
-            return "# Mock Eval Table\n"
+            return fake_comparison
 
         monkeypatch.setattr("hardened_doc_rag.cli._run_eval", _fake_run_eval)
         runner = CliRunner()
         result = runner.invoke(
             cli_app,
-            ["eval", "--dataset", str(ds), "--profiles", "v3_hardened", "--output", str(out_md)],
+            [
+                "eval",
+                "--dataset",
+                str(ds),
+                "--profiles",
+                "v3_hardened",
+                "--output",
+                str(out_md),
+                "--cases-output",
+                str(out_cases),
+            ],
         )
         assert result.exit_code == 0
-        assert out_md.read_text(encoding="utf-8") == "# Mock Eval Table\n"
+        assert "| `v3_hardened` |" in out_md.read_text(encoding="utf-8")
+        rows = [json.loads(line) for line in out_cases.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 1
+        assert rows[0]["case_id"] == "case_1"
+        assert rows[0]["profile"] == "v3_hardened"
+        assert rows[0]["judge_rationale"] == "exact match"
+        assert rows[0]["cited_pages"] == [["fin_10k", 3]]

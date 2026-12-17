@@ -7,6 +7,7 @@ Exposes one entry point `ask()` returning a `QueryStream` handle so streaming ca
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator, Callable
 from time import perf_counter
 
@@ -14,6 +15,7 @@ from pydantic import ValidationError
 
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.types import (
+    VISUAL_CONTENT_HEADING,
     AnswerDeltaEvent,
     AnsweredOutcome,
     ChatMessage,
@@ -23,9 +25,11 @@ from hardened_doc_rag.types import (
     ModelCompletionDone,
     ModelProvider,
     ModelTextDelta,
+    PageImageStore,
     QueryEvent,
     QueryOutcome,
     QueryRequest,
+    QueryVisualReader,
     RefusalReason,
     RefusedOutcome,
     RefusedRetrieval,
@@ -35,6 +39,8 @@ from hardened_doc_rag.types import (
 )
 
 __all__ = ["IncrementalJsonAnswerExtractor", "QueryEngine", "QueryStream"]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class QueryStream:
@@ -149,14 +155,69 @@ class QueryEngine:
         self,
         corpus: Corpus,
         provider: ModelProvider,
+        *,
+        visual_reader: QueryVisualReader | None = None,
+        page_image_store: PageImageStore | None = None,
+        max_visual_pages: int = 3,
     ) -> None:
         self._corpus = corpus
         self._provider = provider
         self._max_retries = corpus.profile.max_healing_retries
+        self._visual_reader = visual_reader
+        self._page_image_store = page_image_store
+        self._max_visual_pages = max(0, max_visual_pages)
 
     def ask(self, request: QueryRequest) -> QueryStream:
         """Execute one grounded query. Stream events via `async for` or `await .collect()`."""
         return QueryStream(lambda: self._execute(request))
+
+    async def _inspect_visual_pages(self, decision: GroundedEvidence) -> str:
+        if (
+            not self._corpus.profile.enable_query_visual_reading
+            or self._visual_reader is None
+            or self._page_image_store is None
+            or self._max_visual_pages <= 0
+        ):
+            return ""
+
+        try:
+            target_pages: list[tuple[str, int]] = []
+            seen: set[tuple[str, int]] = set()
+            for chunk in decision.chunks:
+                key = (str(chunk.doc_id), chunk.page_number)
+                if key in seen:
+                    continue
+                if (
+                    VISUAL_CONTENT_HEADING not in chunk.content
+                    and not self._page_image_store.has_visual_elements(*key)
+                ):
+                    continue
+                seen.add(key)
+                target_pages.append(key)
+                if len(target_pages) >= self._max_visual_pages:
+                    break
+
+            if not target_pages:
+                return ""
+
+            loaded_pages: list[tuple[str, int, bytes]] = []
+            for doc_id, page_number in target_pages:
+                png_bytes = self._page_image_store.load_page_png(doc_id, page_number)
+                if png_bytes is not None:
+                    loaded_pages.append((doc_id, page_number, png_bytes))
+
+            if not loaded_pages:
+                return ""
+
+            return (
+                await self._visual_reader.read_visual_pages(
+                    query=decision.query,
+                    pages=loaded_pages,
+                )
+            ).strip()
+        except Exception as exc:
+            _LOGGER.warning("Query-time visual inspection failed; continuing with text chunks: %s", exc)
+            return ""
 
     async def _execute(self, request: QueryRequest) -> AsyncIterator[QueryEvent]:
         started = perf_counter()
@@ -193,7 +254,8 @@ class QueryEngine:
         )
         yield RetrievalCompletedEvent(trace=trace)
 
-        messages = _build_grounded_messages(decision)
+        visual_analysis = await self._inspect_visual_pages(decision)
+        messages = _build_grounded_messages(decision, visual_analysis=visual_analysis)
         schema = CitedAnswer.model_json_schema()
         last_error = ""
 
@@ -253,11 +315,21 @@ def _validate_completion(
         return None, str(exc)
 
 
-def _build_grounded_messages(evidence: GroundedEvidence) -> list[ChatMessage]:
+def _build_grounded_messages(
+    evidence: GroundedEvidence,
+    *,
+    visual_analysis: str = "",
+) -> list[ChatMessage]:
     context_blocks = [
         f"[doc_id={c.doc_id}, page={c.page_number}, has_table={c.has_table}]\n{c.content}"
         for c in evidence.chunks
     ]
+    cleaned_visual = visual_analysis.strip()
+    if cleaned_visual:
+        context_blocks.insert(
+            0,
+            f"[Query-Time Visual Inspection of Original Page Images]\n{cleaned_visual}",
+        )
     allowed_list = ", ".join(f"({doc}, p.{page})" for doc, page in sorted(evidence.allowed_pages))
     system = (
         "You are a precision financial document analyst. Answer strictly from the provided evidence "
@@ -265,6 +337,12 @@ def _build_grounded_messages(evidence: GroundedEvidence) -> list[ChatMessage]:
         "`citations`. Every citation MUST use an exact (doc_id, page_number) pair from: "
         f"{allowed_list}. Preserve table figures verbatim and never invent numbers or pages."
     )
+    if cleaned_visual:
+        system += (
+            " When query-time visual inspection of original page images is provided alongside "
+            "ingest-time visual transcriptions, prefer the direct visual inspection for chart "
+            "values, trajectories, and diagram structure."
+        )
     user = f"Question: {evidence.query}\n\nEvidence:\n\n" + "\n\n---\n\n".join(context_blocks)
     return [
         ChatMessage(role="system", content=system),

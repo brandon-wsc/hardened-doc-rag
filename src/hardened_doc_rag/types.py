@@ -16,6 +16,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 VECTOR_DIMENSIONS = 1536
+VISUAL_CONTENT_HEADING = "### Visual Content (Charts & Figures)"
 
 DocId = NewType("DocId", str)
 DomainId = NewType("DomainId", str)
@@ -52,6 +53,9 @@ class ProfileConfig:
     max_healing_retries: int
     enable_vlm_captioning: bool = False
     enable_reranker: bool = False
+    enable_query_visual_reading: bool = False
+    enable_adjacent_page_expansion: bool = False
+    max_adjacent_chunks: int = 8
     top_k: int = 8
     rrf_k: int = 60
     max_chunk_tokens: int = 512
@@ -87,6 +91,8 @@ PROFILES: Mapping[ProfileName, ProfileConfig] = {
         max_healing_retries=2,
         enable_vlm_captioning=True,
         enable_reranker=True,
+        enable_query_visual_reading=True,
+        enable_adjacent_page_expansion=True,
     ),
 }
 
@@ -465,6 +471,38 @@ class PageVisualDescriber(Protocol):
         page_number: int,
     ) -> str:
         """Return structured Markdown for charts/figures on the page, or 'NO_VISUAL_DATA'."""
+        ...
+
+
+@runtime_checkable
+class PageImageStore(Protocol):
+    """Narrow adapter boundary for loading rendered PNGs of original PDF pages."""
+
+    def has_visual_elements(self, doc_id: str, page_number: int) -> bool:
+        """Return True when the PDF page contains charts, figures, or non-trivial visual graphics."""
+        ...
+
+    def load_page_png(self, doc_id: str, page_number: int) -> bytes | None:
+        """Return PNG bytes for 1-indexed page_number of doc_id, or None if unavailable."""
+        ...
+
+
+@runtime_checkable
+class QueryVisualReader(Protocol):
+    """Narrow adapter boundary for query-time VLM inspection of retrieved visual PDF pages."""
+
+    @property
+    def model_id(self) -> str:
+        """Vision model identifier."""
+        ...
+
+    async def read_visual_pages(
+        self,
+        *,
+        query: str,
+        pages: Sequence[tuple[str, int, bytes]],
+    ) -> str:
+        """Inspect rendered (doc_id, page_number, png_bytes) pages to answer query."""
         ...
 
 

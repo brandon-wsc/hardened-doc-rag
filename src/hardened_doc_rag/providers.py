@@ -7,8 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import os
+import pathlib
+import re
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
@@ -25,13 +30,30 @@ from hardened_doc_rag.types import (
 )
 
 __all__ = [
+    "DirectoryPdfPageImageStore",
     "OpenAIModelProvider",
+    "OpenAIQueryVisualReader",
     "OpenAIVisionDescriber",
     "OpenRouterReranker",
+    "make_page_image_store",
     "make_provider",
+    "make_query_visual_reader",
     "make_reranker",
     "make_visual_describer",
 ]
+
+_SAFE_DOC_ID_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+_QUERY_VLM_SYSTEM_PROMPT = (
+    "You are a precision financial and technical visual analyst inspecting original PDF page "
+    "images to answer a user's question directly from the pixels. "
+    "Examine all relevant charts, graphs, plots, tables, and diagrams on the attached page(s) "
+    "and report exact chart values, axis labels, units, legends, curve trajectories "
+    "(peaks, troughs, turning points, years/quarters), visual volatility comparisons, and "
+    "diagram hierarchies needed to answer the question. "
+    "Cite (doc_id, page_number) for every observation. "
+    "Read directly from the pixels and never guess or invent values that are not clearly visible."
+)
 
 _VLM_SYSTEM_PROMPT = (
     "You extract visual data from PDF pages for a financial and technical RAG index. "
@@ -425,4 +447,232 @@ def make_reranker(settings: AppSettings) -> OpenRouterReranker | None:
         api_key=settings.resolved_rerank_api_key,
         base_url=settings.resolved_rerank_base_url,
         rerank_model=settings.rerank_model,
+    )
+
+
+def _write_bytes_atomic(path: pathlib.Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.stem}.{os.getpid()}.{uuid4().hex}.tmp"
+    tmp_path.write_bytes(data)
+    tmp_path.replace(path)
+
+
+class DirectoryPdfPageImageStore:
+    """Renders 1-indexed PDF pages from `<pdf_dir>/<doc_id>.pdf` to PNG bytes with optional disk cache."""
+
+    def __init__(
+        self,
+        pdf_dir: pathlib.Path,
+        *,
+        cache_dir: pathlib.Path | None = None,
+        dpi: int = 180,
+    ) -> None:
+        self._pdf_dir = pdf_dir.resolve()
+        self._cache_dir = cache_dir
+        self._dpi = dpi
+        self._visual_cache: dict[tuple[str, int], bool] = {}
+
+    def _is_valid_request(self, doc_id: str, page_number: int) -> bool:
+        return bool(
+            doc_id
+            and page_number >= 1
+            and "/" not in doc_id
+            and "\\" not in doc_id
+            and ".." not in doc_id
+        )
+
+    def _resolve_pdf_path(self, doc_id: str, page_number: int) -> pathlib.Path | None:
+        if not self._is_valid_request(doc_id, page_number):
+            return None
+        pdf_path = (self._pdf_dir / f"{doc_id}.pdf").resolve()
+        if pdf_path.parent != self._pdf_dir or not pdf_path.is_file():
+            return None
+        return pdf_path
+
+    def has_visual_elements(self, doc_id: str, page_number: int) -> bool:
+        """Return True when the PDF page has non-trivial raster images or vector chart drawings."""
+        key = (doc_id, page_number)
+        cached = self._visual_cache.get(key)
+        if cached is not None:
+            return cached
+
+        pdf_path = self._resolve_pdf_path(doc_id, page_number)
+        if pdf_path is None:
+            self._visual_cache[key] = False
+            return False
+
+        import pymupdf
+
+        has_visual = False
+        try:
+            with pymupdf.open(pdf_path) as doc:
+                if page_number <= len(doc):
+                    pg = doc[page_number - 1]
+                    page_area = max(1.0, float(pg.rect.width * pg.rect.height))
+                    has_big_img = any(
+                        (float(rect.width * rect.height) / page_area) >= 0.02
+                        for img in pg.get_images(full=True)
+                        for rect in pg.get_image_rects(img[0])
+                    )
+                    has_visual = has_big_img or len(pg.get_drawings()) >= 20
+        except Exception:
+            has_visual = False
+
+        self._visual_cache[key] = has_visual
+        return has_visual
+
+    def _cache_path(self, doc_id: str, page_number: int) -> pathlib.Path | None:
+        if self._cache_dir is None:
+            return None
+        safe_doc_id = _SAFE_DOC_ID_RE.sub("_", doc_id)
+        return self._cache_dir / "page_pngs" / f"{safe_doc_id}_p{page_number}_dpi{self._dpi}.png"
+
+    def load_page_png(self, doc_id: str, page_number: int) -> bytes | None:
+        """Return PNG bytes for 1-indexed page_number of doc_id, or None if unavailable."""
+        if not self._is_valid_request(doc_id, page_number):
+            return None
+
+        cache_path = self._cache_path(doc_id, page_number)
+        if cache_path is not None and cache_path.is_file():
+            with contextlib.suppress(OSError):
+                return cache_path.read_bytes()
+
+        pdf_path = self._resolve_pdf_path(doc_id, page_number)
+        if pdf_path is None:
+            return None
+
+        import pymupdf
+
+        try:
+            with pymupdf.open(pdf_path) as doc:
+                if page_number > len(doc):
+                    return None
+                pixmap = doc[page_number - 1].get_pixmap(dpi=self._dpi)
+                png_bytes = bytes(pixmap.tobytes("png"))
+        except Exception:
+            return None
+
+        if cache_path is not None:
+            with contextlib.suppress(OSError):
+                _write_bytes_atomic(cache_path, png_bytes)
+        return png_bytes
+
+
+class OpenAIQueryVisualReader:
+    """Narrow QueryVisualReader backed by openai.AsyncOpenAI multimodal chat completions."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        vlm_model: str,
+        timeout_seconds: float = 90.0,
+        max_tokens: int = 2048,
+        max_retries: int = 4,
+        retry_base_seconds: float = 2.0,
+    ) -> None:
+        if not api_key:
+            raise ValueError("VLM API key (VLM_API_KEY or OPENAI_API_KEY) must be set")
+        if not vlm_model:
+            raise ValueError("QUERY_VLM_MODEL must be non-empty")
+        self._vlm_model = vlm_model
+        self._max_tokens = max_tokens
+        self._max_retries = max(0, max_retries)
+        self._retry_base_seconds = retry_base_seconds
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout_seconds,
+        )
+
+    @property
+    def model_id(self) -> str:
+        return self._vlm_model
+
+    async def read_visual_pages(
+        self,
+        *,
+        query: str,
+        pages: Sequence[tuple[str, int, bytes]],
+    ) -> str:
+        """Inspect rendered (doc_id, page_number, png_bytes) pages to answer query."""
+        if not pages:
+            return ""
+
+        content_parts: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Question: {query}\n\n"
+                    "Inspect the attached original PDF page image(s) carefully and report all "
+                    "exact visual facts needed to answer the question, citing (doc_id, page_number)."
+                ),
+            }
+        ]
+        for doc_id, page_number, image_png in pages:
+            b64 = base64.b64encode(image_png).decode("ascii")
+            content_parts.append(
+                {"type": "text", "text": f"Page image for ({doc_id}, page {page_number}):"}
+            )
+            content_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{b64}"},
+                }
+            )
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _QUERY_VLM_SYSTEM_PROMPT},
+            {"role": "user", "content": content_parts},
+        ]
+
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                resp = await self._client.chat.completions.create(
+                    model=self._vlm_model,
+                    temperature=0.0,
+                    max_tokens=self._max_tokens,
+                    messages=messages,  # type: ignore[arg-type]
+                )
+                if not resp.choices:
+                    return ""
+                return (resp.choices[0].message.content or "").strip()
+            except (RateLimitError, APITimeoutError, APIConnectionError) as exc:
+                last_exc = exc
+                if attempt >= self._max_retries:
+                    raise
+                await asyncio.sleep(self._retry_base_seconds * (2**attempt))
+        if last_exc is not None:
+            raise last_exc
+        return ""
+
+
+def make_query_visual_reader(settings: AppSettings) -> OpenAIQueryVisualReader | None:
+    """Build an OpenAIQueryVisualReader when QUERY_VLM_MODEL and an API key are configured."""
+    if not settings.query_vlm_model or not settings.resolved_vlm_api_key:
+        return None
+    return OpenAIQueryVisualReader(
+        api_key=settings.resolved_vlm_api_key,
+        base_url=settings.resolved_vlm_base_url,
+        vlm_model=settings.query_vlm_model,
+    )
+
+
+def make_page_image_store(
+    settings: AppSettings,
+    *,
+    pdf_dir: pathlib.Path | None = None,
+) -> DirectoryPdfPageImageStore | None:
+    """Build a DirectoryPdfPageImageStore when a source PDF directory is configured."""
+    resolved_pdf_dir = pdf_dir or (
+        pathlib.Path(settings.pdf_source_dir) if settings.pdf_source_dir else None
+    )
+    if resolved_pdf_dir is None:
+        return None
+    cache_dir = pathlib.Path(settings.parse_cache_dir) if settings.parse_cache_dir else None
+    return DirectoryPdfPageImageStore(
+        pdf_dir=resolved_pdf_dir,
+        cache_dir=cache_dir,
     )

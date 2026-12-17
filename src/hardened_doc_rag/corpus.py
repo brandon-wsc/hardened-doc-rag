@@ -27,6 +27,7 @@ from datasketch import MinHash, MinHashLSH
 from hardened_doc_rag.types import (
     PROFILES,
     VECTOR_DIMENSIONS,
+    VISUAL_CONTENT_HEADING,
     ChunkId,
     ChunkReranker,
     CleanedPage,
@@ -77,6 +78,7 @@ __all__ = [
     "inspect_page",
     "merge_visual_description",
     "parse_markdown_blocks",
+    "select_adjacent_page_targets",
     "serialize_minhash",
 ]
 
@@ -189,6 +191,17 @@ WHERE profile = %s
   AND (%s::boolean IS NULL OR has_table = %s)
 ORDER BY embedding <=> %s::vector ASC
 LIMIT %s;
+"""
+
+_ADJACENT_PAGES_SQL = """
+SELECT chunk_id, doc_id, page_number, domain, has_table, content
+FROM document_chunks
+WHERE profile = %s
+  AND doc_id = %s
+  AND page_number = ANY(%s)
+  AND (%s::text IS NULL OR domain = %s)
+  AND (%s::boolean IS NULL OR has_table = %s)
+ORDER BY page_number ASC, chunk_index ASC;
 """
 
 
@@ -373,7 +386,7 @@ def merge_visual_description(markdown: str, visual_description: str) -> str:
         return markdown
 
     prose_only, _ = _strip_image_placeholders(markdown)
-    visual_section = f"### Visual Content (Charts & Figures)\n\n{desc}"
+    visual_section = f"{VISUAL_CONTENT_HEADING}\n\n{desc}"
     if not prose_only:
         return visual_section
     return f"{prose_only}\n\n{visual_section}"
@@ -748,6 +761,36 @@ def evaluate_refusal_gate(
         thresholds=thresholds,
         candidates_inspected=tuple(chunks),
     )
+
+
+def select_adjacent_page_targets(
+    chunks: Sequence[ScoredChunk],
+) -> tuple[DocId, tuple[int, ...]] | None:
+    """Pick the dominant document and ranked adjacent pages (`page ± 1`) not yet retrieved."""
+    if not chunks:
+        return None
+
+    doc_counts: Counter[DocId] = Counter(chunk.doc_id for chunk in chunks)
+    dominant_doc_id = max(doc_counts.items(), key=lambda item: item[1])[0]
+
+    present_pages: set[int] = set()
+    ordered_pages: list[int] = []
+    for chunk in chunks:
+        if chunk.doc_id == dominant_doc_id and chunk.page_number not in present_pages:
+            present_pages.add(chunk.page_number)
+            ordered_pages.append(chunk.page_number)
+
+    seen_adjacent: set[int] = set()
+    adjacent_pages: list[int] = []
+    for page in ordered_pages:
+        for candidate in (page - 1, page + 1):
+            if candidate >= 1 and candidate not in present_pages and candidate not in seen_adjacent:
+                seen_adjacent.add(candidate)
+                adjacent_pages.append(candidate)
+
+    if not adjacent_pages:
+        return None
+    return dominant_doc_id, tuple(adjacent_pages)
 
 
 # ---------------------------------------------------------------------------
@@ -1469,9 +1512,16 @@ class Corpus:
             self._thresholds,
             enforce_gate=self._profile.enforce_refusal_gate,
         )
-        if isinstance(decision, RefusedRetrieval) or not should_rerank:
+        if isinstance(decision, RefusedRetrieval):
             return decision
-        return await self._rerank_evidence(decision, limit=limit)
+        candidate_pool = decision.chunks
+        if should_rerank:
+            decision = await self._rerank_evidence(decision, limit=limit)
+        return await self._expand_adjacent_pages(
+            decision,
+            candidate_pool=candidate_pool,
+            filters=filters,
+        )
 
     async def _rerank_evidence(
         self,
@@ -1502,6 +1552,132 @@ class Corpus:
         return GroundedEvidence(
             query=decision.query,
             chunks=final_chunks,
+            max_dense_similarity=decision.max_dense_similarity,
+            max_bm25_score=decision.max_bm25_score,
+            top_rrf_score=decision.top_rrf_score,
+            thresholds=decision.thresholds,
+            gate_bypassed=decision.gate_bypassed,
+        )
+
+    async def _fetch_adjacent_page_chunks(
+        self,
+        dominant_doc_id: DocId,
+        missing_pages: list[int],
+        page_rank: dict[int, int],
+        seen_ids: set[ChunkId],
+        *,
+        filters: SearchFilter,
+    ) -> list[ScoredChunk]:
+        domain_val = str(filters.domain) if filters.domain is not None else None
+        try:
+            async with self._pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    _ADJACENT_PAGES_SQL,
+                    (
+                        self._profile.name.value,
+                        str(dominant_doc_id),
+                        missing_pages,
+                        domain_val,
+                        domain_val,
+                        filters.has_table,
+                        filters.has_table,
+                    ),
+                )
+                rows = await cur.fetchall()
+        except Exception:
+            return []
+
+        fetched: list[tuple[int, int, ScoredChunk]] = []
+        for row_idx, row in enumerate(rows):
+            chunk_id = ChunkId(row[0])
+            doc_id = DocId(row[1])
+            page_number = int(row[2])
+            if doc_id != dominant_doc_id or page_number not in page_rank or chunk_id in seen_ids:
+                continue
+            fetched.append(
+                (
+                    page_rank[page_number],
+                    row_idx,
+                    ScoredChunk(
+                        chunk_id=chunk_id,
+                        doc_id=doc_id,
+                        page_number=page_number,
+                        domain=DomainId(row[3]),
+                        has_table=bool(row[4]),
+                        content=str(row[5]),
+                        dense_similarity=0.0,
+                        bm25_score=0.0,
+                        rrf_score=0.0,
+                    ),
+                )
+            )
+        fetched.sort(key=lambda item: (item[0], item[1]))
+        return [chunk for _, _, chunk in fetched]
+
+    async def _expand_adjacent_pages(
+        self,
+        decision: GroundedEvidence,
+        *,
+        candidate_pool: Sequence[ScoredChunk],
+        filters: SearchFilter,
+    ) -> GroundedEvidence:
+        if (
+            not self._profile.enable_adjacent_page_expansion
+            or self._profile.max_adjacent_chunks <= 0
+        ):
+            return decision
+
+        target = select_adjacent_page_targets(decision.chunks)
+        if target is None:
+            return decision
+
+        dominant_doc_id, adjacent_pages = target
+        page_rank = {page: idx for idx, page in enumerate(adjacent_pages)}
+        max_added = self._profile.max_adjacent_chunks
+        seen_ids: set[ChunkId] = {chunk.chunk_id for chunk in decision.chunks}
+        added: list[ScoredChunk] = []
+        covered_pages: set[int] = set()
+
+        pool_matches = sorted(
+            (
+                chunk
+                for chunk in candidate_pool
+                if chunk.doc_id == dominant_doc_id
+                and chunk.page_number in page_rank
+                and chunk.chunk_id not in seen_ids
+            ),
+            key=lambda c: (page_rank[c.page_number], -c.rrf_score),
+        )
+        for chunk in pool_matches:
+            if len(added) >= max_added:
+                break
+            if chunk.chunk_id not in seen_ids:
+                seen_ids.add(chunk.chunk_id)
+                added.append(chunk)
+                covered_pages.add(chunk.page_number)
+
+        missing_pages = [page for page in adjacent_pages if page not in covered_pages]
+        if missing_pages and len(added) < max_added:
+            db_chunks = await self._fetch_adjacent_page_chunks(
+                dominant_doc_id,
+                missing_pages,
+                page_rank,
+                seen_ids,
+                filters=filters,
+            )
+            for chunk in db_chunks:
+                if len(added) >= max_added:
+                    break
+                if chunk.chunk_id not in seen_ids:
+                    seen_ids.add(chunk.chunk_id)
+                    added.append(chunk)
+
+        if not added:
+            return decision
+
+        return GroundedEvidence(
+            query=decision.query,
+            chunks=decision.chunks + tuple(added),
             max_dense_similarity=decision.max_dense_similarity,
             max_bm25_score=decision.max_bm25_score,
             top_rrf_score=decision.top_rrf_score,

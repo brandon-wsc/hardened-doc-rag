@@ -36,6 +36,8 @@ class AppSettings(BaseSettings):
     vlm_api_key: str | None = Field(default=None)
     vlm_base_url: str | None = Field(default=None)
     vlm_model: str | None = Field(default="nvidia/nemotron-3.5-super-vl:free")
+    query_vlm_model: str | None = Field(default="qwen/qwen4-35b-a3b")
+    pdf_source_dir: str | None = Field(default=None)
 
     # Optional reranker endpoint for second-stage cross-encoder scoring (V3_HARDENED)
     rerank_api_key: str | None = Field(default=None)
