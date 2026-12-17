@@ -19,7 +19,8 @@ build/
 !.env.example
 
 # Local data / artifacts / OS
-data/
+data/*
+!data/unidoc_finance_audit.jsonl
 *.pdf
 .DS_Store
 .idea/

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+from collections.abc import Mapping
 from typing import Annotated, Any
 
 import typer
@@ -15,8 +16,10 @@ from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
     BenchmarkComparison,
+    CaseAuditEntry,
     EvalCase,
     ModelProviderAnswerJudge,
+    load_audit_manifest,
     load_eval_cases_from_jsonl,
     load_unidoc_bench_finance,
     render_comparison_markdown,
@@ -24,6 +27,7 @@ from hardened_doc_rag.eval_harness import (
     write_case_diagnostics_jsonl,
 )
 from hardened_doc_rag.providers import (
+    make_judge_provider,
     make_page_image_store,
     make_provider,
     make_query_visual_reader,
@@ -189,6 +193,8 @@ async def _run_eval(
     enable_rerank: bool = True,
     pdf_dir: pathlib.Path | None = None,
     enable_query_vlm: bool = True,
+    audit_entries: Mapping[str, CaseAuditEntry] | None = None,
+    audit_manifest_name: str = "",
     settings: AppSettings,
 ) -> BenchmarkComparison:
     provider = make_provider(settings)
@@ -197,7 +203,8 @@ async def _run_eval(
     page_image_store = (
         make_page_image_store(settings, pdf_dir=pdf_dir) if enable_query_vlm else None
     )
-    judge = ModelProviderAnswerJudge(provider) if use_judge else None
+    judge_provider = make_judge_provider(settings) if use_judge else None
+    judge = ModelProviderAnswerJudge(judge_provider) if judge_provider is not None else None
     async with AsyncConnectionPool(
         conninfo=settings.database_url,
         open=False,
@@ -230,6 +237,9 @@ async def _run_eval(
             corpus_wide=corpus_wide,
             concurrency=concurrency,
             judge=judge,
+            audit_entries=audit_entries,
+            judge_model=settings.resolved_judge_model if use_judge else "",
+            audit_manifest_name=audit_manifest_name,
         )
 
 
@@ -312,10 +322,18 @@ def eval_cmd(
             help="Optional JSONL file path to write per-case diagnostic traces.",
         ),
     ] = None,
+    audit_file: Annotated[
+        pathlib.Path | None,
+        typer.Option(
+            "--audit-file",
+            help="Optional JSONL audit manifest marking defective benchmark reference cases.",
+        ),
+    ] = None,
 ) -> None:
     """Run reproducible V1/V2/V3 A/B evaluation and emit a Markdown comparison table."""
     try:
         parsed_profiles = parse_profile_list(profiles)
+        audit_entries = load_audit_manifest(audit_file) if audit_file is not None else None
         if dataset == "unidoc-finance":
             doc_id_filter = (
                 {part.strip() for part in doc_ids.split(",") if part.strip()}
@@ -340,6 +358,8 @@ def eval_cmd(
                 enable_rerank=rerank,
                 pdf_dir=pdf_dir,
                 enable_query_vlm=query_vlm,
+                audit_entries=audit_entries,
+                audit_manifest_name=audit_file.name if audit_file is not None else "",
                 settings=AppSettings(),
             )
         )

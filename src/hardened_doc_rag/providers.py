@@ -35,6 +35,7 @@ __all__ = [
     "OpenAIQueryVisualReader",
     "OpenAIVisionDescriber",
     "OpenRouterReranker",
+    "make_judge_provider",
     "make_page_image_store",
     "make_provider",
     "make_query_visual_reader",
@@ -111,6 +112,10 @@ class OpenAIModelProvider:
     @property
     def dimensions(self) -> int:
         return self._dimensions
+
+    @property
+    def llm_model(self) -> str:
+        return self._llm_model
 
     async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
         """Embed text batches via /embeddings (OpenRouter / OpenAI compatible)."""
@@ -216,6 +221,18 @@ def make_provider(settings: AppSettings) -> OpenAIModelProvider:
         api_key=settings.openai_api_key,
         base_url=settings.openai_base_url,
         llm_model=settings.llm_model,
+        embedding_model=settings.embedding_model,
+        dimensions=settings.embedding_dimensions,
+        embedding_api_key=settings.resolved_embedding_api_key,
+        embedding_base_url=settings.resolved_embedding_base_url,
+    )
+
+
+def make_judge_provider(settings: AppSettings) -> OpenAIModelProvider:
+    return OpenAIModelProvider(
+        api_key=settings.resolved_judge_api_key,
+        base_url=settings.resolved_judge_base_url,
+        llm_model=settings.resolved_judge_model,
         embedding_model=settings.embedding_model,
         dimensions=settings.embedding_dimensions,
         embedding_api_key=settings.resolved_embedding_api_key,
