@@ -1225,3 +1225,32 @@ class TestEvalCli:
         assert res_all.exit_code == 0
         assert load_calls[1]["domains"] == UNIDOC_DOMAINS
         assert eval_calls[1]["dataset_name"] == "Salesforce/UniDoc-Bench (all 8 domains)"
+
+    def test_synthetic_ood_cases_scoped_to_requested_domains(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeDatasets:
+            @staticmethod
+            def load_dataset(name: str, *, data_files: dict[str, str], split: str) -> list[dict[str, Any]]:
+                _ = (name, data_files)
+                return [
+                    {
+                        "id": f"unidoc_{split}_0",
+                        "question": f"What is covered in {split}?",
+                        "gt_image_paths": [f"{split}_doc_page_1.png"],
+                        "answer": "Example.",
+                        "answer_type": "text_only",
+                        "question_type": "factual_retrieval",
+                    }
+                ]
+
+        monkeypatch.setattr("hardened_doc_rag.eval_harness.importlib.import_module", lambda _: _FakeDatasets)
+
+        single_legal = load_unidoc_bench(("legal",), include_synthetic_ood=True)
+        legal_ood = [c for c in single_legal if c.is_out_of_domain]
+        assert len(legal_ood) == len(SYNTHETIC_OOD_CASES)
+        assert {str(c.domain) for c in legal_ood} == {"legal"}
+
+        two_dom = load_unidoc_bench(("legal", "healthcare"), include_synthetic_ood=True)
+        two_ood = [c for c in two_dom if c.is_out_of_domain]
+        assert [str(c.domain) for c in two_ood] == ["legal", "healthcare", "legal", "healthcare"]

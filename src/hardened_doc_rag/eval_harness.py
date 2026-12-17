@@ -595,7 +595,21 @@ def load_unidoc_bench(
             )
         )
     if include_synthetic_ood:
-        cases.extend(SYNTHETIC_OOD_CASES)
+        for idx, ood_case in enumerate(SYNTHETIC_OOD_CASES):
+            target_domain = DomainId(ordered_domains[idx % len(ordered_domains)])
+            cases.append(
+                EvalCase(
+                    case_id=ood_case.case_id,
+                    query=ood_case.query,
+                    domain=target_domain,
+                    doc_id=ood_case.doc_id,
+                    expected_pages=ood_case.expected_pages,
+                    reference_answer=ood_case.reference_answer,
+                    answer_type=ood_case.answer_type,
+                    question_type=ood_case.question_type,
+                    is_out_of_domain=True,
+                )
+            )
     return cases
 
 
