@@ -26,6 +26,11 @@ class AppSettings(BaseSettings):
     openai_base_url: str = Field(default="https://openrouter.ai/api/v1")
     llm_model: str = Field(default="deepseek/deepseek-v4.1-flash-1017")
 
+    # Optional separate LLM-as-a-Judge endpoint/model (falls back to generator LLM settings)
+    judge_api_key: str | None = Field(default=None)
+    judge_base_url: str | None = Field(default=None)
+    judge_model: str | None = Field(default=None)
+
     # Optional separate embedding endpoint (falls back to openai_api_key / openai_base_url)
     embedding_api_key: str | None = Field(default=None)
     embedding_base_url: str | None = Field(default=None)
@@ -58,6 +63,18 @@ class AppSettings(BaseSettings):
     min_dense_similarity: float = Field(default=0.38, ge=0.0, le=1.0)
     lexical_rescue_dense_floor: float = Field(default=0.22, ge=0.0, le=1.0)
     lexical_rescue_min_bm25: float = Field(default=0.28, ge=0.0)
+
+    @property
+    def resolved_judge_api_key(self) -> str:
+        return self.judge_api_key or self.openai_api_key
+
+    @property
+    def resolved_judge_base_url(self) -> str:
+        return self.judge_base_url or self.openai_base_url
+
+    @property
+    def resolved_judge_model(self) -> str:
+        return self.judge_model or self.llm_model
 
     @property
     def resolved_embedding_api_key(self) -> str:

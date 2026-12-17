@@ -13,22 +13,26 @@ from typer.testing import CliRunner
 
 from hardened_doc_rag.cli import app as cli_app
 from hardened_doc_rag.cli import load_pdf_sources, parse_profile_list
+from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
     SYNTHETIC_OOD_CASES,
     BenchmarkComparison,
+    CaseAuditEntry,
     CaseEvalResult,
     EvalCase,
     JudgeVerdict,
     ModelProviderAnswerJudge,
     ProfileEvalMetrics,
     _parse_gt_image_paths,
+    load_audit_manifest,
     load_eval_cases_from_jsonl,
     percentile,
     render_comparison_markdown,
     run_ab_benchmark,
     write_case_diagnostics_jsonl,
 )
+from hardened_doc_rag.providers import make_judge_provider
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
     PROFILES,
@@ -516,6 +520,8 @@ class TestEvalHarness:
             "refused_correctly",
             "answer_correct",
             "judge_rationale",
+            "audit_verdict",
+            "excluded_from_verified",
             "attempts_used",
             "latency_ms",
             "expected_pages",
@@ -538,6 +544,185 @@ class TestEvalHarness:
         assert rows[1]["answer_correct"] is False
         assert rows[1]["judge_rationale"] == "outcome_refused"
         assert rows[1]["cited_pages"] == []
+        assert rows[0]["audit_verdict"] == ""
+        assert rows[0]["excluded_from_verified"] is False
+
+    def test_judge_settings_fallback_and_override(self) -> None:
+        fallback = AppSettings(
+            openai_api_key="sk-gen",
+            openai_base_url="https://gen.example/v1",
+            llm_model="gen/model-a",
+        )
+        assert fallback.resolved_judge_api_key == "sk-gen"
+        assert fallback.resolved_judge_base_url == "https://gen.example/v1"
+        assert fallback.resolved_judge_model == "gen/model-a"
+        fallback_provider = make_judge_provider(fallback)
+        assert fallback_provider.llm_model == "gen/model-a"
+
+        override = AppSettings(
+            openai_api_key="sk-gen",
+            openai_base_url="https://gen.example/v1",
+            llm_model="gen/model-a",
+            judge_api_key="sk-judge",
+            judge_base_url="https://judge.example/v1",
+            judge_model="judge/model-b",
+        )
+        assert override.resolved_judge_api_key == "sk-judge"
+        assert override.resolved_judge_base_url == "https://judge.example/v1"
+        assert override.resolved_judge_model == "judge/model-b"
+        judge_provider = make_judge_provider(override)
+        assert judge_provider.llm_model == "judge/model-b"
+        assert judge_provider.dimensions == override.embedding_dimensions
+
+    def test_load_audit_manifest_real_file_and_errors(self, tmp_path: pathlib.Path) -> None:
+        manifest_path = (
+            pathlib.Path(__file__).resolve().parents[1] / "data" / "unidoc_finance_audit.jsonl"
+        )
+        entries = load_audit_manifest(manifest_path)
+        assert len(entries) == 13
+        excluded = [e for e in entries.values() if e.exclude_from_verified]
+        retained = [e for e in entries.values() if not e.exclude_from_verified]
+        assert len(excluded) == 12
+        assert len(retained) == 1
+        assert retained[0].case_id == "unidoc_fin_17"
+        assert retained[0].verdict == "system_error"
+
+        with pytest.raises(FileNotFoundError):
+            load_audit_manifest(tmp_path / "missing_audit.jsonl")
+
+        dup_path = tmp_path / "dup_audit.jsonl"
+        row = json.dumps(
+            {
+                "case_id": "dup_1",
+                "verdict": "ref_wrong",
+                "exclude_from_verified": True,
+            }
+        )
+        dup_path.write_text(f"{row}\n{row}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Duplicate case_id 'dup_1'"):
+            load_audit_manifest(dup_path)
+
+    async def test_audit_manifest_computes_verified_correctness_while_preserving_raw(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        class _CaseAwareJudge:
+            async def grade(
+                self,
+                *,
+                query: str,
+                reference_answer: str,
+                candidate_answer: str,
+            ) -> JudgeVerdict:
+                _ = (query, candidate_answer)
+                is_ok = "GOOD" in reference_answer
+                return JudgeVerdict(correct=is_ok, rationale="ok" if is_ok else "mismatch")
+
+        cases = [
+            EvalCase(
+                case_id="case_good",
+                query="What was Cloud operating margin?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+                reference_answer="GOOD 31.4%",
+            ),
+            EvalCase(
+                case_id="case_ref_wrong",
+                query="What was Cloud operating margin in 2024?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+                reference_answer="BAD reference",
+            ),
+            EvalCase(
+                case_id="case_sys_err",
+                query="What was Enterprise operating margin?",
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+                reference_answer="BAD system miss",
+            ),
+            EvalCase(
+                case_id="ood_1",
+                query="How do I bake sourdough bread?",
+                is_out_of_domain=True,
+            ),
+        ]
+        audit_entries = {
+            "case_ref_wrong": CaseAuditEntry(
+                case_id="case_ref_wrong",
+                verdict="ref_wrong",
+                exclude_from_verified=True,
+                evidence_pages=(("fin_10k", 3),),
+            ),
+            "case_sys_err": CaseAuditEntry(
+                case_id="case_sys_err",
+                verdict="system_error",
+                exclude_from_verified=False,
+                evidence_pages=(("fin_10k", 3),),
+            ),
+        }
+        engine = QueryEngine(
+            cast(Corpus, _ProfileFakeCorpus(ProfileName.V3_HARDENED, refuse_ood=True)),
+            _EvalProvider(),
+        )
+
+        # Without audit manifest: verified fields are None/0 and Markdown omits Verified column
+        raw_only = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: engine},
+            dataset_name="finance-raw",
+            top_k=5,
+            judge=_CaseAwareJudge(),
+        )
+        raw_m = raw_only.profiles[0]
+        assert raw_m.answer_correctness_rate == pytest.approx(1 / 3)
+        assert raw_m.verified_in_domain_count is None
+        assert raw_m.verified_answer_correctness_rate is None
+        assert raw_m.excluded_audit_case_count == 0
+        raw_md = render_comparison_markdown(raw_only)
+        assert "Verified Correctness" not in raw_md
+        assert "Judge Model:" not in raw_md
+        assert "Audit Manifest:" not in raw_md
+
+        # With audit manifest: Raw score stays 1/3, Verified excludes only case_ref_wrong -> 1/2
+        audited = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: engine},
+            dataset_name="finance-audited",
+            top_k=5,
+            judge=_CaseAwareJudge(),
+            audit_entries=audit_entries,
+            judge_model="judge/model-x",
+            audit_manifest_name="unidoc_finance_audit.jsonl",
+        )
+        m = audited.profiles[0]
+        assert m.answer_correctness_rate == pytest.approx(1 / 3)
+        assert m.excluded_audit_case_count == 1
+        assert m.verified_in_domain_count == 2
+        assert m.verified_answer_correctness_rate == pytest.approx(0.5)
+
+        by_id = {r.case_id: r for r in m.results}
+        assert by_id["case_good"].audit_verdict == ""
+        assert by_id["case_good"].excluded_from_verified is False
+        assert by_id["case_ref_wrong"].audit_verdict == "ref_wrong"
+        assert by_id["case_ref_wrong"].excluded_from_verified is True
+        assert by_id["case_sys_err"].audit_verdict == "system_error"
+        assert by_id["case_sys_err"].excluded_from_verified is False
+
+        md = render_comparison_markdown(audited)
+        assert "- **Judge Model:** `judge/model-x`" in md
+        assert "- **Audit Manifest:** `unidoc_finance_audit.jsonl`" in md
+        assert "| Answer Correctness | Verified Correctness |" in md
+        assert "| 33.3% | 50.0% (2/3) |" in md
+
+        out_jsonl = tmp_path / "audited_cases.jsonl"
+        write_case_diagnostics_jsonl(audited, out_jsonl)
+        rows = {
+            row["case_id"]: row
+            for row in (json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines())
+        }
+        assert rows["case_ref_wrong"]["audit_verdict"] == "ref_wrong"
+        assert rows["case_ref_wrong"]["excluded_from_verified"] is True
+        assert rows["case_sys_err"]["audit_verdict"] == "system_error"
+        assert rows["case_sys_err"]["excluded_from_verified"] is False
 
 
 class TestEvalCli:
@@ -645,3 +830,70 @@ class TestEvalCli:
         assert rows[0]["profile"] == "v3_hardened"
         assert rows[0]["judge_rationale"] == "exact match"
         assert rows[0]["cited_pages"] == [["fin_10k", 3]]
+
+    def test_cli_eval_passes_audit_file_and_prints_verified_correctness(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        ds = tmp_path / "mini.jsonl"
+        ds.write_text(json.dumps({"case_id": "c1", "query": "What was margin?"}) + "\n", encoding="utf-8")
+        audit_path = tmp_path / "audit.jsonl"
+        audit_path.write_text(
+            json.dumps({"case_id": "c1", "verdict": "ref_wrong", "exclude_from_verified": True})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        captured: dict[str, Any] = {}
+
+        async def _fake_run_eval(*args: Any, **kwargs: Any) -> BenchmarkComparison:
+            _ = args
+            captured.update(kwargs)
+            return BenchmarkComparison(
+                dataset_name="mini.jsonl",
+                top_k=5,
+                generated_at_utc="2026-01-01T00:00:00+00:00",
+                judge_model="judge/model-x",
+                audit_manifest_name=kwargs["audit_manifest_name"],
+                profiles=(
+                    ProfileEvalMetrics(
+                        profile=ProfileName.V3_HARDENED,
+                        in_domain_count=2,
+                        ood_count=0,
+                        page_recall_at_k=1.0,
+                        full_page_recall_at_k=1.0,
+                        citation_grounding_rate=1.0,
+                        ood_refusal_rate=0.0,
+                        failed_validation_count=0,
+                        total_healing_retries=0,
+                        p50_latency_ms=10.0,
+                        p95_latency_ms=10.0,
+                        answer_correctness_rate=0.5,
+                        verified_in_domain_count=1,
+                        verified_answer_correctness_rate=1.0,
+                        excluded_audit_case_count=1,
+                    ),
+                ),
+            )
+
+        monkeypatch.setattr("hardened_doc_rag.cli._run_eval", _fake_run_eval)
+        runner = CliRunner()
+        result = runner.invoke(
+            cli_app,
+            [
+                "eval",
+                "--dataset",
+                str(ds),
+                "--profiles",
+                "v3_hardened",
+                "--audit-file",
+                str(audit_path),
+            ],
+        )
+        assert result.exit_code == 0
+        assert "c1" in captured["audit_entries"]
+        assert captured["audit_manifest_name"] == "audit.jsonl"
+        assert "Verified Correctness" in result.output
+        assert "100.0% (1/2)" in result.output
+        assert "Judge Model:" in result.output

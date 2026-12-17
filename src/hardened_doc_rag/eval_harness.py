@@ -41,12 +41,14 @@ __all__ = [
     "SYNTHETIC_OOD_CASES",
     "AnswerJudge",
     "BenchmarkComparison",
+    "CaseAuditEntry",
     "CaseEvalResult",
     "EvalCase",
     "JudgeVerdict",
     "ModelProviderAnswerJudge",
     "ProfileEvalMetrics",
     "evaluate_profile",
+    "load_audit_manifest",
     "load_eval_cases_from_jsonl",
     "load_unidoc_bench_finance",
     "percentile",
@@ -54,6 +56,25 @@ __all__ = [
     "run_ab_benchmark",
     "write_case_diagnostics_jsonl",
 ]
+
+
+class CaseAuditEntry(BaseModel):
+    """Pixel-verified audit classification for a benchmark reference case."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    case_id: str
+    verdict: Literal[
+        "ref_wrong",
+        "ref_wrong_gt_page",
+        "ref_overscoped",
+        "ref_question_mismatch",
+        "system_error",
+    ]
+    exclude_from_verified: bool
+    evidence_pages: tuple[tuple[str, int], ...] = ()
+    summary: str = ""
+    observed_ground_truth: str = ""
 
 
 class JudgeVerdict(BaseModel):
@@ -158,6 +179,8 @@ class CaseEvalResult:
     reference_answer: str = ""
     candidate_answer: str = ""
     judge_rationale: str = ""
+    audit_verdict: str = ""
+    excluded_from_verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +200,9 @@ class ProfileEvalMetrics:
     p95_latency_ms: float
     results: tuple[CaseEvalResult, ...] = ()
     answer_correctness_rate: float | None = None
+    verified_in_domain_count: int | None = None
+    verified_answer_correctness_rate: float | None = None
+    excluded_audit_case_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +214,8 @@ class BenchmarkComparison:
     generated_at_utc: str
     profiles: tuple[ProfileEvalMetrics, ...]
     corpus_wide: bool = False
+    judge_model: str = ""
+    audit_manifest_name: str = ""
 
 
 SYNTHETIC_OOD_CASES: tuple[EvalCase, ...] = (
@@ -252,6 +280,25 @@ def _parse_expected_pages(raw_pages: Any, default_doc_id: str | None) -> tuple[t
         elif isinstance(item, int) and not isinstance(item, bool) and default_doc_id:
             pairs.append((default_doc_id, item))
     return tuple(pairs)
+
+
+def load_audit_manifest(path: pathlib.Path) -> dict[str, CaseAuditEntry]:
+    """Load and validate a JSONL audit manifest keyed by case_id."""
+    if not path.exists():
+        raise FileNotFoundError(f"Audit manifest file not found: {path}")
+
+    entries: dict[str, CaseAuditEntry] = {}
+    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        entry = CaseAuditEntry.model_validate_json(stripped)
+        if entry.case_id in entries:
+            raise ValueError(
+                f"Duplicate case_id '{entry.case_id}' in audit manifest {path} (line {idx})"
+            )
+        entries[entry.case_id] = entry
+    return entries
 
 
 def load_eval_cases_from_jsonl(
@@ -370,6 +417,7 @@ def _score_case(
     elapsed_ms: float,
     *,
     verdict: JudgeVerdict | None = None,
+    audit_entry: CaseAuditEntry | None = None,
 ) -> CaseEvalResult:
     retrieved_page_set = {(str(c.doc_id), c.page_number) for c in outcome.trace.chunks}
     retrieved_pages = tuple(sorted(retrieved_page_set))
@@ -428,6 +476,8 @@ def _score_case(
         reference_answer=case.reference_answer,
         candidate_answer=candidate_answer,
         judge_rationale=verdict.rationale if verdict is not None else "",
+        audit_verdict=audit_entry.verdict if audit_entry is not None else "",
+        excluded_from_verified=audit_entry.exclude_from_verified if audit_entry is not None else False,
     )
 
 
@@ -460,6 +510,7 @@ async def evaluate_profile(
     corpus_wide: bool = False,
     concurrency: int = 5,
     judge: AnswerJudge | None = None,
+    audit_entries: Mapping[str, CaseAuditEntry] | None = None,
 ) -> ProfileEvalMetrics:
     """Run all evaluation cases against one QueryEngine profile and aggregate metrics.
 
@@ -483,7 +534,8 @@ async def evaluate_profile(
             outcome = await engine.ask(req).collect()
             elapsed_ms = (perf_counter() - started) * 1000.0
             verdict = await _grade_outcome(case, outcome, judge)
-        return _score_case(case, outcome, elapsed_ms, verdict=verdict)
+        audit_entry = audit_entries.get(case.case_id) if audit_entries is not None else None
+        return _score_case(case, outcome, elapsed_ms, verdict=verdict, audit_entry=audit_entry)
 
     results = list(await asyncio.gather(*(_run_case(case) for case in cases)))
 
@@ -504,6 +556,19 @@ async def evaluate_profile(
     answer_correctness = (
         sum(1 for r in judged if r.answer_correct) / len(judged) if judged else None
     )
+    verified_in_domain_count: int | None = None
+    verified_answer_correctness: float | None = None
+    excluded_audit_case_count = 0
+    if audit_entries is not None:
+        excluded_audit_case_count = sum(1 for r in in_domain if r.excluded_from_verified)
+        verified_in_domain = [r for r in in_domain if not r.excluded_from_verified]
+        verified_in_domain_count = len(verified_in_domain)
+        verified_judged = [r for r in verified_in_domain if r.answer_correct is not None]
+        verified_answer_correctness = (
+            sum(1 for r in verified_judged if r.answer_correct) / len(verified_judged)
+            if verified_judged
+            else None
+        )
     ood_refusal = sum(1 for r in ood if r.refused_correctly) / len(ood) if ood else 0.0
     failed_count = sum(1 for r in results if r.outcome_kind == "failed")
     healing_retries = sum(r.attempts_used - 1 for r in results if r.attempts_used > 1)
@@ -522,6 +587,9 @@ async def evaluate_profile(
         p95_latency_ms=percentile(latencies, 95.0),
         results=tuple(results),
         answer_correctness_rate=answer_correctness,
+        verified_in_domain_count=verified_in_domain_count,
+        verified_answer_correctness_rate=verified_answer_correctness,
+        excluded_audit_case_count=excluded_audit_case_count,
     )
 
 
@@ -534,6 +602,9 @@ async def run_ab_benchmark(
     corpus_wide: bool = False,
     concurrency: int = 5,
     judge: AnswerJudge | None = None,
+    audit_entries: Mapping[str, CaseAuditEntry] | None = None,
+    judge_model: str = "",
+    audit_manifest_name: str = "",
 ) -> BenchmarkComparison:
     """Run reproducible A/B evaluation across all provided profiles in order."""
     metrics: list[ProfileEvalMetrics] = []
@@ -547,6 +618,7 @@ async def run_ab_benchmark(
                 corpus_wide=corpus_wide,
                 concurrency=concurrency,
                 judge=judge,
+                audit_entries=audit_entries,
             )
         )
     return BenchmarkComparison(
@@ -555,48 +627,101 @@ async def run_ab_benchmark(
         generated_at_utc=datetime.now(UTC).isoformat(),
         profiles=tuple(metrics),
         corpus_wide=corpus_wide,
+        judge_model=judge_model,
+        audit_manifest_name=audit_manifest_name,
     )
 
 
 def render_comparison_markdown(comparison: BenchmarkComparison) -> str:
     """Render a clean Markdown A/B benchmark table suitable for `eval/results_comparison.md`."""
-    scope_label = "corpus-wide (all docs in domain)" if comparison.corpus_wide else "single-doc (filtered by doc_id)"
+    scope_label = (
+        "corpus-wide (all docs in domain)"
+        if comparison.corpus_wide
+        else "single-doc (filtered by doc_id)"
+    )
     has_correctness = any(m.answer_correctness_rate is not None for m in comparison.profiles)
-    header = (
-        "| Profile | In-Domain | OOD | Page Recall@K | Full-Page Recall@K | Citation Grounding | Answer Correctness | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |"
-        if has_correctness
-        else "| Profile | In-Domain | OOD | Page Recall@K | Full-Page Recall@K | Citation Grounding | OOD Refusal Rate | Failed Validations | Healing Retries | p50 (ms) | p95 (ms) |"
+    has_verified = any(m.verified_answer_correctness_rate is not None for m in comparison.profiles)
+
+    headers = [
+        "Profile",
+        "In-Domain",
+        "OOD",
+        "Page Recall@K",
+        "Full-Page Recall@K",
+        "Citation Grounding",
+    ]
+    if has_correctness:
+        headers.append("Answer Correctness")
+    if has_verified:
+        headers.append("Verified Correctness")
+    headers.extend(
+        [
+            "OOD Refusal Rate",
+            "Failed Validations",
+            "Healing Retries",
+            "p50 (ms)",
+            "p95 (ms)",
+        ]
     )
-    divider = (
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-        if has_correctness
-        else "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-    )
+
+    header = "| " + " | ".join(headers) + " |"
+    divider = "| --- |" + " ---: |" * (len(headers) - 1)
+
     lines = [
         "# Evaluation Comparison — `hardened-doc-rag`",
         "",
         f"- **Dataset:** `{comparison.dataset_name}`",
         f"- **Retrieval Scope:** `{scope_label}`",
         f"- **Top-K:** `{comparison.top_k}`",
-        f"- **Generated (UTC):** `{comparison.generated_at_utc}`",
-        "",
-        header,
-        divider,
     ]
+    if comparison.judge_model:
+        lines.append(f"- **Judge Model:** `{comparison.judge_model}`")
+    if comparison.audit_manifest_name:
+        lines.append(f"- **Audit Manifest:** `{comparison.audit_manifest_name}`")
+    lines.extend(
+        [
+            f"- **Generated (UTC):** `{comparison.generated_at_utc}`",
+            "",
+            header,
+            divider,
+        ]
+    )
     for m in comparison.profiles:
-        correctness_cell = (
-            f" {m.answer_correctness_rate * 100:.1f}% |"
-            if has_correctness and m.answer_correctness_rate is not None
-            else (" N/A |" if has_correctness else "")
+        cells = [
+            f"`{m.profile.value}`",
+            str(m.in_domain_count),
+            str(m.ood_count),
+            f"{m.page_recall_at_k * 100:.1f}%",
+            f"{m.full_page_recall_at_k * 100:.1f}%",
+            f"{m.citation_grounding_rate * 100:.1f}%",
+        ]
+        if has_correctness:
+            cells.append(
+                f"{m.answer_correctness_rate * 100:.1f}%"
+                if m.answer_correctness_rate is not None
+                else "N/A"
+            )
+        if has_verified:
+            if m.verified_answer_correctness_rate is not None:
+                if m.verified_in_domain_count is not None:
+                    cells.append(
+                        f"{m.verified_answer_correctness_rate * 100:.1f}% "
+                        f"({m.verified_in_domain_count}/{m.in_domain_count})"
+                    )
+                else:
+                    cells.append(f"{m.verified_answer_correctness_rate * 100:.1f}%")
+            else:
+                cells.append("N/A")
+        cells.extend(
+            [
+                f"{m.ood_refusal_rate * 100:.1f}%",
+                str(m.failed_validation_count),
+                str(m.total_healing_retries),
+                f"{m.p50_latency_ms:.1f}",
+                f"{m.p95_latency_ms:.1f}",
+            ]
         )
-        lines.append(
-            f"| `{m.profile.value}` | {m.in_domain_count} | {m.ood_count} "
-            f"| {m.page_recall_at_k * 100:.1f}% | {m.full_page_recall_at_k * 100:.1f}% "
-            f"| {m.citation_grounding_rate * 100:.1f}% |"
-            f"{correctness_cell}"
-            f" {m.ood_refusal_rate * 100:.1f}% | {m.failed_validation_count} "
-            f"| {m.total_healing_retries} | {m.p50_latency_ms:.1f} | {m.p95_latency_ms:.1f} |"
-        )
+        lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
     return "\n".join(lines)
 
@@ -621,6 +746,8 @@ def write_case_diagnostics_jsonl(comparison: BenchmarkComparison, path: pathlib.
                 "refused_correctly": case_result.refused_correctly,
                 "answer_correct": case_result.answer_correct,
                 "judge_rationale": case_result.judge_rationale,
+                "audit_verdict": case_result.audit_verdict,
+                "excluded_from_verified": case_result.excluded_from_verified,
                 "attempts_used": case_result.attempts_used,
                 "latency_ms": case_result.latency_ms,
                 "expected_pages": [[doc, page] for doc, page in case_result.expected_pages],
