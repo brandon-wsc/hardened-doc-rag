@@ -1181,8 +1181,8 @@ class Corpus:
             self._visual_describer = visual_describer
         self._vlm_concurrency = max(1, vlm_concurrency)
         self._reranker = reranker
-        self._exact_seen: set[Sha256Hex] = set()
-        self._lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
+        self._exact_seen_by_domain: dict[DomainId, set[Sha256Hex]] = {}
+        self._lsh_by_domain: dict[DomainId, MinHashLSH] = {}
 
     @property
     def profile(self) -> ProfileConfig:
@@ -1193,19 +1193,24 @@ class Corpus:
             return
         await cur.execute(
             """
-            SELECT staging_id, content_sha256, minhash_signature
+            SELECT staging_id, domain, content_sha256, minhash_signature
             FROM doc_staging
             WHERE profile = %s AND status = 'INDEXED'
             """,
             (self._profile.name.value,),
         )
         rows = await cur.fetchall()
-        self._exact_seen.clear()
-        self._lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
-        for staging_id, content_sha, mh_blob in rows:
-            self._exact_seen.add(Sha256Hex(content_sha))
+        self._exact_seen_by_domain.clear()
+        self._lsh_by_domain.clear()
+        for staging_id, domain_raw, content_sha, mh_blob in rows:
+            domain = DomainId(str(domain_raw))
+            self._exact_seen_by_domain.setdefault(domain, set()).add(Sha256Hex(content_sha))
             if mh_blob:
-                self._lsh.insert(str(staging_id), deserialize_minhash(bytes(mh_blob)))
+                lsh = self._lsh_by_domain.get(domain)
+                if lsh is None:
+                    lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
+                    self._lsh_by_domain[domain] = lsh
+                lsh.insert(str(staging_id), deserialize_minhash(bytes(mh_blob)))
 
     async def ensure_ready(self) -> None:
         """Apply DDL idempotently and hydrate exact-SHA + MinHash LSH state from doc_staging."""
@@ -1294,7 +1299,8 @@ class Corpus:
         chunks_written = 0
         q_counts: Counter[QuarantineReason] = Counter()
         pending_pages: list[tuple[CleanedPage, list[VerifiedChunk]]] = []
-        batch_exact_seen = set(self._exact_seen)
+        batch_exact_seen: set[Sha256Hex] = set(self._exact_seen_by_domain.get(source.domain, ()))
+        domain_lsh = self._lsh_by_domain.get(source.domain) if self._profile.enable_dedup else None
 
         for raw in raw_pages:
             if raw.page_number in terminal_pages:
@@ -1305,7 +1311,7 @@ class Corpus:
                 file_sha256=file_sha,
                 profile=self._profile,
                 exact_seen=batch_exact_seen,
-                lsh_index=self._lsh if self._profile.enable_dedup else None,
+                lsh_index=domain_lsh,
             )
             if isinstance(outcome, QuarantinedPage):
                 await self._persist_quarantine(outcome)
@@ -1404,9 +1410,13 @@ class Corpus:
     def _register_dedup(self, page: CleanedPage) -> None:
         if not self._profile.enable_dedup:
             return
-        self._exact_seen.add(page.content_sha256)
+        self._exact_seen_by_domain.setdefault(page.domain, set()).add(page.content_sha256)
         if page.minhash_signature:
-            self._lsh.insert(str(page.staging_id), deserialize_minhash(page.minhash_signature))
+            lsh = self._lsh_by_domain.get(page.domain)
+            if lsh is None:
+                lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
+                self._lsh_by_domain[page.domain] = lsh
+            lsh.insert(str(page.staging_id), deserialize_minhash(page.minhash_signature))
 
     async def _prepare_document_staging(
         self,
@@ -1420,9 +1430,9 @@ class Corpus:
                 """
                 SELECT page_number, file_sha256, status
                 FROM doc_staging
-                WHERE profile = %s AND doc_id = %s
+                WHERE profile = %s AND domain = %s AND doc_id = %s
                 """,
-                (self._profile.name.value, str(source.doc_id)),
+                (self._profile.name.value, str(source.domain), str(source.doc_id)),
             )
             rows = await cur.fetchall()
             if not rows:
@@ -1431,8 +1441,8 @@ class Corpus:
             existing_shas = {row[1] for row in rows}
             if force_reingest or existing_shas != {str(file_sha)}:
                 await cur.execute(
-                    "DELETE FROM doc_staging WHERE profile = %s AND doc_id = %s",
-                    (self._profile.name.value, str(source.doc_id)),
+                    "DELETE FROM doc_staging WHERE profile = %s AND domain = %s AND doc_id = %s",
+                    (self._profile.name.value, str(source.domain), str(source.doc_id)),
                 )
                 await conn.commit()
                 await self._hydrate_dedup_state(cur)
@@ -1450,7 +1460,7 @@ class Corpus:
                     quarantine_reason, quarantine_detail, cleaned_markdown, minhash_signature
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, 'QUARANTINED', %s, %s, NULL, NULL)
-                ON CONFLICT (profile, doc_id, page_number) DO UPDATE SET
+                ON CONFLICT (profile, domain, doc_id, page_number) DO UPDATE SET
                     file_sha256 = EXCLUDED.file_sha256,
                     content_sha256 = EXCLUDED.content_sha256,
                     status = 'QUARANTINED',
@@ -1489,7 +1499,7 @@ class Corpus:
                     quarantine_reason, quarantine_detail, cleaned_markdown, minhash_signature
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, 'INDEXED', NULL, NULL, %s, %s)
-                ON CONFLICT (profile, doc_id, page_number) DO UPDATE SET
+                ON CONFLICT (profile, domain, doc_id, page_number) DO UPDATE SET
                     file_sha256 = EXCLUDED.file_sha256,
                     content_sha256 = EXCLUDED.content_sha256,
                     status = 'INDEXED',
