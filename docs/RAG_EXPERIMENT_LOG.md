@@ -35,6 +35,10 @@ Corpus for Run 5: 24 real `finance` PDFs (~405 pages), 79 in-domain QAs (`text_o
 | R5 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v2_hybrid_table` | 82.3% | 46.8% | 72.2% | 46.8% | 0.0% | 6 failed validations; RRF without reranker lost recall vs dense-only |
 | R5 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` | **92.4%** | **62.0%** | **89.9%** | **64.6%** | **100.0%** | **0 failed validations**, 3 healing retries; p50 7.2s, p95 19.9s |
 | R6 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` + `cohere/rerank-5-fast` | **98.7%** | **68.4%** | **94.9%** | 63.3% | **100.0%** | **+6.3 pp Page Recall, +6.4 pp Full-Page Recall, +5.0 pp Grounding**; 0 failed validations, 3 retries; rerank cost `$0.68 / 1k queries` |
+| R6-diag | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` + per-case JSONL | **98.7%** | 68.4% | 92.4% | 60.8% | **100.0%** | Diagnostic baseline (48/79): `image_only` 35.3%, `image+text` 60.0%, `table` 71.4%, `text` 71.4%; 1 failed validation, 4 retries |
+| R7 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` + Query-Time VLM (`qwen4-35b-a3b`) | **98.7%** | 68.4% | **97.5%** | 63.3% | **100.0%** | **+5.1 pp Grounding**, **0 failed validations** (2 retries); `image_only` 35.3% -> 41.2%, `table` 71.4% -> **78.6%** |
+| R8 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | `v3_hardened` + Query-Time VLM + `±1` Adjacent Pages | **98.7%** | **93.7%** | 92.4% | 62.0% | **100.0%** | **+25.3 pp Full-Page Recall** (`table` 100.0%, `image_only` 94.1%, `text` 92.9%); `image_only` 47.1%, `text` **78.6%**; 9 healing retries (longer context exposed generator ceiling) |
+| R9 | 2026-12-16 | Corpus-wide, `K=8` | `deepseek-v4.1-flash-1017` | R8 with `QUERY_VLM_MODEL=deepseek-v4.1-flash-1017` | **98.7%** | **93.7%** | 93.7% | 58.2% | **100.0%** | Rejected default swap: `image_only` regressed 47.1% -> 35.3%, `text` regressed 78.6% -> 67.9% |
 
 ---
 
@@ -82,12 +86,32 @@ Corpus for Run 5: 24 real `finance` PDFs (~405 pages), 79 in-domain QAs (`text_o
   - `nvidia/nemotron-3.5-rerank-8b`: 76/79 requests failed with HTTP 429 (`Model busy`).
 - **End-to-End R6 Finding (Bottleneck Shifted):** Wiring `cohere/rerank-5-fast` after the deterministic refusal gate lifted `Page Recall@8` (**92.4% -> 98.7%**), `Full-Page Recall@8` (**62.0% -> 68.4%**), and `Citation Grounding` (**89.9% -> 94.9%**) while preserving **100.0%** OOD Refusal and **0** failed validations. Yet `Answer Correctness` stayed within 1 QA of R5 (**63.3%** vs **64.6%**, 50/79 vs 51/79). With a **31.6 pp** gap between Citation Grounding (94.9%) and Answer Correctness (63.3%), the dominant limiter is no longer finding the right page; it is now chunk fidelity (table-footnote/unit binding, VLM chart accuracy) and generator/reasoning capacity.
 
+### 2.8 Per-Case Failure Diagnostics, Query-Time Visual Reading (R7), Adjacent Page Expansion (R8), and 5-VLM Bakeoff
+- **R6 Per-Case Failure Taxonomy (31 wrong answers on 79 QAs):** Exporting per-case JSONL traces (`--cases-output`) ruled out pure arithmetic errors (**0/31**) and exposed the actual failure distribution:
+  1. **Chart/visual reading fidelity on already-recalled pages (13/31, 41.9%):** `image_only` had **94.1%** Full-Page Recall@8 (16/17) yet only **35.3%** Answer Correctness (6/17).
+  2. **Multi-page missing pages (10/31, 32.3%):** `Full-Page Recall@8 = 68.4%` left 1–2 pages outside Top-8 (`unidoc_fin_64` was the sole `Any-Page Recall = False` case).
+  3. **Table parsing / footnote separation / truncation (4/31, 12.9%):** `unidoc_fin_23`, `89`, `122`, `182`.
+  4. **Multi-page summarization omissions (3/31, 9.7%):** `unidoc_fin_54`, `127`, `188`.
+  5. **Generator JSON newline loop (1/31, 3.2%):** `unidoc_fin_48`.
+- **Query-Time Visual Reading (R7):** Inspecting up to 3 top-ranked visual page PNGs (180 DPI cached on disk) directly with the user's question *after* the refusal gate — detected via PyMuPDF `has_visual_elements` (raster area >= 2% or >= 20 vector drawings, 100% recall on `image_only` and `image_plus_text`, fixing a silent heading-overwrite bug where VLM-emitted `### Figure ...` headings replaced `### Visual Content`) — lifted `Citation Grounding` (**92.4% -> 97.5%**), eliminated failed validations (**1 -> 0**), and raised `image_only` (**35.3% -> 41.2%**) and `table_required` (**71.4% -> 78.6%**).
+- **Dominant-Doc `±1` Adjacent Page Expansion (R8):** Appending up to 8 chunks from adjacent pages (`page ± 1`) of the dominant retrieved document after reranking lifted `Full-Page Recall@8` from **68.4% -> 93.7% (+25.3 pp)** (`table_required`: **100.0%**, `image_only`: **94.1%**, `text_only`: **92.9%**) while preserving **100.0%** OOD Refusal. `image_only` reached **47.1%** and `text_only` reached **78.6%**, while `Healing Retries` jumped from **2 -> 9**, showing that longer context (up to 16 chunks) now exposes `deepseek-v4.1-flash-1017` generator capacity limits.
+- **5-VLM Controlled Bakeoff (37 Visual Cases: 17 `image_only` + 20 `image_plus_text`):**
+  - `mistralai/mistral-large-4-0` (`$0.70/$2.10` per 1M): **51.4% (19/37)** overall, **`image_only` 58.8% (10/17, +23.5 pp over R6)**, `image+text` 45.0%, p50 35.8s.
+  - `qwen/qwen4-35b-a3b` (`$0.02/$0.15` per 1M, kept as default): **48.6% (18/37)** overall, `image_only` 47.1% (8/17), `image+text` 50.0%, p50 33.0s.
+  - `deepseek/deepseek-v4.1-flash-1214` (`$0.03/$0.46`) & `1017` (`$0.04/$0.25`): tied at **45.9% (17/37)** (`image_only` 35.3%, `image+text` 55.0%).
+  - `qwen/qwen3-vl-235b-a22b-instruct` (`$0.21/$1.90`): **45.9% (17/37)** (`image_only` 41.2%, `image+text` 50.0%).
+  - Excluded during run: `anthropic/claude-haiku-5.5` (HTTP 403 regional restriction in HK); `z-ai/glm-4.6v` (>10m timeout on 37 cases).
+- **UniDoc-Bench Reference Noise Floor (Pixel-Verified):** All 5 VLM families failed the exact same 13/37 visual cases. Direct pixel inspection of `0184489` p.3 (`unidoc_fin_91`, 30-Year Fixed Mortgage chart) confirmed the actual chart trough is **2016 Q4 (~2.84%)** and the 2018 Q3 endpoint is **~3.11%** — all 5 VLMs read the chart accurately while the UniDoc-Bench reference answer stated `2016 Q3 (2.8%)` and `3.0%`, causing strict LLM-as-a-Judge false negatives.
+
 ---
 
 ## 3. Open RAG Backlog (Tracked as We Scale)
 
-- [x] **VLM Captioning for Chart/Figure Pages:** Implemented in R4 (`v3_hardened` ingest-time chart-to-Markdown-table extraction with `NO_VISUAL_DATA` sentinel and content-addressed disk cache; lifted Answer Correctness 45.8% -> 66.7%). Future follow-up: evaluate query-time vision fallback for ultra-dense charts if needed at scale.
+- [x] **VLM Captioning for Chart/Figure Pages:** Implemented in R4 (`v3_hardened` ingest-time chart-to-Markdown-table extraction with `NO_VISUAL_DATA` sentinel and content-addressed disk cache; lifted Answer Correctness 45.8% -> 66.7%).
 - [x] **Full-Page Recall@K Metric:** Added in R5 (`CaseEvalResult.full_page_recalled` / `ProfileEvalMetrics.full_page_recall_at_k`), exposing a 30.4 pp gap between Any-Page (92.4%) and Full-Page (62.0%) recall on 24 finance PDFs.
 - [x] **Reranker (Candidate Pool -> Top-K):** Implemented in R6 (`ChunkReranker` + `OpenRouterReranker` defaulting to `cohere/rerank-5-fast` after the refusal gate on `v3_hardened`; lifted Page Recall@8 92.4% -> 98.7%, Full-Page Recall@8 62.0% -> 68.4%, Citation Grounding 89.9% -> 94.9%, OOD Refusal 100.0%).
+- [x] **Per-Case Eval Diagnostics (`--cases-output`):** Added structured JSONL diagnostic export (`answer_type`, `question_type`, expected/retrieved/cited pages, reference/candidate answers, `judge_rationale`) in `eval_harness.py` and `cli.py`.
+- [x] **Query-Time Visual Page Reading (R7):** Added `PageImageStore` (`DirectoryPdfPageImageStore` with PyMuPDF `has_visual_elements` and 180 DPI PNG disk cache) + `QueryVisualReader` (`OpenAIQueryVisualReader` defaulting to `qwen/qwen4-35b-a3b`, configurable via `QUERY_VLM_MODEL`) strictly post-gate on `v3_hardened`.
+- [x] **Dominant-Doc Adjacent Page Expansion (R8):** Added post-rerank `±1` adjacent page expansion (`select_adjacent_page_targets` + `_expand_adjacent_pages`, capped at 8 chunks) on `v3_hardened`, lifting `Full-Page Recall@8` from 68.4% -> **93.7%**.
 - [ ] **Table-Footnote & Heading Breadcrumb Binding:** Attach hierarchical heading breadcrumbs and adjacent footnote/unit lines to `TableBlock` chunks, and evaluate row-group splitting with repeated headers for oversized tables.
 - [ ] **70,000-Page pgvector HNSW Filtering:** Evaluate `hnsw.iterative_scan = relaxed_order` or `(profile, domain)` partial HNSW indexes before scaling across all 8 domains.
