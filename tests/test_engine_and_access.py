@@ -884,6 +884,39 @@ class TestDirectoryPdfPageImageStore:
         pdf_path.unlink()
         assert store.load_page_png("sample_report", 1) == png_bytes
 
+    def test_resolves_nested_domain_subdirs_and_rejects_escaping_symlinks(
+        self,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        pdf_dir = tmp_path / "pdfs"
+        (pdf_dir / "finance").mkdir(parents=True)
+        (pdf_dir / "legal").mkdir(parents=True)
+
+        def _make_pdf(target: pathlib.Path, label: str) -> None:
+            doc = fitz.open()
+            page = doc.new_page()
+            page.insert_text((72, 72), label)
+            doc.save(target)
+            doc.close()
+
+        _make_pdf(pdf_dir / "flat_doc.pdf", "Flat")
+        _make_pdf(pdf_dir / "finance" / "fin_nested.pdf", "Finance Nested")
+        _make_pdf(pdf_dir / "legal" / "legal_nested.pdf", "Legal Nested")
+
+        outside = tmp_path / "outside_secret.pdf"
+        _make_pdf(outside, "Secret")
+        (pdf_dir / "legal" / "escape_link.pdf").symlink_to(outside)
+
+        store = DirectoryPdfPageImageStore(pdf_dir, dpi=72)
+        for doc_id in ("flat_doc", "fin_nested", "legal_nested"):
+            png = store.load_page_png(doc_id, 1)
+            assert png is not None
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+
+        assert store.load_page_png("escape_link", 1) is None
+        assert store.load_page_png("legal/legal_nested", 1) is None
+        assert store.load_page_png("../outside_secret", 1) is None
+
     def test_factory_helpers_respect_config(self, tmp_path: pathlib.Path) -> None:
         assert make_query_visual_reader(AppSettings(openai_api_key="", query_vlm_model="qwen/qwen4-35b-a3b")) is None
         assert make_query_visual_reader(AppSettings(openai_api_key="sk-key", query_vlm_model="")) is None

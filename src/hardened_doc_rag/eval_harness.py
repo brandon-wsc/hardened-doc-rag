@@ -1,8 +1,9 @@
 """Reproducible A/B evaluation harness comparing V1 (Naive), V2 (Hybrid+Table), and V3 (Hardened).
 
-Evaluates against Salesforce/UniDoc-Bench (finance subset) or local JSONL suites plus
-synthetic out-of-domain refusal queries, measuring Page Recall@K, Full-Page Recall@K,
-Citation Grounding, Out-of-Domain Refusal Rate, Latency (p50/p95), and Self-Healing Retries.
+Evaluates against Salesforce/UniDoc-Bench (all 8 domains) or local JSONL suites plus
+synthetic and cross-domain out-of-domain refusal queries, measuring Page Recall@K,
+Full-Page Recall@K, Citation Grounding, Out-of-Domain Refusal Rate, Latency (p50/p95),
+and Self-Healing Retries.
 """
 
 from __future__ import annotations
@@ -39,23 +40,41 @@ from hardened_doc_rag.types import (
 
 __all__ = [
     "SYNTHETIC_OOD_CASES",
+    "UNIDOC_DOMAINS",
     "AnswerJudge",
     "BenchmarkComparison",
     "CaseAuditEntry",
     "CaseEvalResult",
+    "DomainEvalMetrics",
     "EvalCase",
     "JudgeVerdict",
     "ModelProviderAnswerJudge",
     "ProfileEvalMetrics",
+    "build_cross_domain_ood_cases",
+    "discover_domain_doc_ids",
     "evaluate_profile",
     "load_audit_manifest",
     "load_eval_cases_from_jsonl",
+    "load_unidoc_bench",
     "load_unidoc_bench_finance",
     "percentile",
     "render_comparison_markdown",
     "run_ab_benchmark",
+    "stratify_cases_by_answer_type",
     "write_case_diagnostics_jsonl",
 ]
+
+UNIDOC_DOMAINS: tuple[str, ...] = (
+    "commerce_manufacturing",
+    "construction",
+    "crm",
+    "education",
+    "energy",
+    "finance",
+    "healthcare",
+    "legal",
+)
+_UNIDOC_DOMAIN_SET: frozenset[str] = frozenset(UNIDOC_DOMAINS)
 
 
 class CaseAuditEntry(BaseModel):
@@ -181,6 +200,23 @@ class CaseEvalResult:
     judge_rationale: str = ""
     audit_verdict: str = ""
     excluded_from_verified: bool = False
+    domain: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DomainEvalMetrics:
+    """Aggregated benchmark metrics for a single domain within a profile."""
+
+    domain: str
+    in_domain_count: int
+    ood_count: int
+    page_recall_at_k: float
+    full_page_recall_at_k: float
+    citation_grounding_rate: float
+    ood_refusal_rate: float
+    failed_validation_count: int
+    p50_latency_ms: float
+    answer_correctness_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +239,7 @@ class ProfileEvalMetrics:
     verified_in_domain_count: int | None = None
     verified_answer_correctness_rate: float | None = None
     excluded_audit_case_count: int = 0
+    by_domain: tuple[DomainEvalMetrics, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +251,7 @@ class BenchmarkComparison:
     generated_at_utc: str
     profiles: tuple[ProfileEvalMetrics, ...]
     corpus_wide: bool = False
+    cross_domain_search: bool = False
     judge_model: str = ""
     audit_manifest_name: str = ""
 
@@ -345,30 +383,123 @@ def load_eval_cases_from_jsonl(
     return cases
 
 
-def load_unidoc_bench_finance(
-    *,
-    limit: int = 25,
-    include_synthetic_ood: bool = True,
-    doc_ids: Collection[str] | None = None,
+def stratify_cases_by_answer_type(
+    cases: Sequence[EvalCase],
+    target_count: int,
 ) -> list[EvalCase]:
-    """Load the finance subset from HuggingFace `Salesforce/UniDoc-Bench`."""
-    try:
-        datasets_mod: Any = importlib.import_module("datasets")
-    except ImportError as exc:
-        raise RuntimeError(
-            "`datasets` is required to load Salesforce/UniDoc-Bench. "
-            "Install optional extra via `uv sync --extra eval`."
-        ) from exc
+    """Deterministically select up to `target_count` cases balanced across `answer_type` buckets."""
+    if target_count <= 0 or not cases:
+        return []
 
+    buckets: dict[str, list[EvalCase]] = {}
+    for case in cases:
+        buckets.setdefault(case.answer_type, []).append(case)
+
+    bucket_keys = sorted(buckets.keys())
+    offsets = {key: 0 for key in bucket_keys}
+    selected: list[EvalCase] = []
+    while len(selected) < target_count:
+        progressed = False
+        for key in bucket_keys:
+            if len(selected) >= target_count:
+                break
+            idx = offsets[key]
+            bucket = buckets[key]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                offsets[key] = idx + 1
+                progressed = True
+        if not progressed:
+            break
+    return selected
+
+
+def build_cross_domain_ood_cases(
+    in_domain_cases: Sequence[EvalCase],
+    *,
+    per_domain: int,
+) -> list[EvalCase]:
+    """Build Hard-OOD cases by pairing each domain with queries sampled from other domains."""
+    if per_domain <= 0:
+        return []
+
+    by_domain: dict[str, list[EvalCase]] = {}
+    for case in in_domain_cases:
+        if case.is_out_of_domain:
+            continue
+        by_domain.setdefault(str(case.domain), []).append(case)
+
+    domain_names = sorted(by_domain.keys())
+    if len(domain_names) < 2:
+        return []
+
+    ood_cases: list[EvalCase] = []
+    for target_domain in domain_names:
+        other_domains = [other for other in domain_names if other != target_domain]
+        offsets = {other: 0 for other in other_domains}
+        picked = 0
+        while picked < per_domain:
+            progressed = False
+            for other in other_domains:
+                if picked >= per_domain:
+                    break
+                idx = offsets[other]
+                pool = by_domain[other]
+                if idx < len(pool):
+                    src = pool[idx]
+                    offsets[other] = idx + 1
+                    ood_cases.append(
+                        EvalCase(
+                            case_id=f"hard_ood_{target_domain}_from_{src.case_id}",
+                            query=src.query,
+                            domain=DomainId(target_domain),
+                            is_out_of_domain=True,
+                        )
+                    )
+                    picked += 1
+                    progressed = True
+            if not progressed:
+                break
+    return ood_cases
+
+
+def discover_domain_doc_ids(
+    pdf_dir: pathlib.Path,
+    domains: Sequence[str],
+) -> dict[str, set[str]]:
+    """Discover available PDF doc_ids per domain from `<pdf_dir>/<domain>` or flat `<pdf_dir>`."""
+    discovered: dict[str, set[str]] = {}
+    for domain in domains:
+        subdir = pdf_dir / domain
+        if subdir.is_dir():
+            ids = {p.stem for p in subdir.glob("*.pdf") if not p.name.startswith(".")}
+            if ids:
+                discovered[domain] = ids
+        elif len(domains) == 1 and pdf_dir.is_dir():
+            ids = {p.stem for p in pdf_dir.glob("*.pdf") if not p.name.startswith(".")}
+            if ids:
+                discovered[domain] = ids
+    return discovered
+
+
+def _load_unidoc_domain_cases(
+    datasets_mod: Any,
+    domain: str,
+    *,
+    limit: int | None,
+    stratified_count: int | None,
+    allowed_docs: set[str] | None,
+) -> list[EvalCase]:
     ds = datasets_mod.load_dataset(
         "Salesforce/UniDoc-Bench",
-        data_files={"finance": "data/finance-00000-of-00001.parquet"},
-        split="finance",
+        data_files={domain: f"data/{domain}-00000-of-00001.parquet"},
+        split=domain,
     )
-    allowed_docs = set(doc_ids) if doc_ids is not None else None
     cases: list[EvalCase] = []
+    # Preserve historical `unidoc_fin_<idx>` IDs so finance audit manifests stay aligned.
+    id_prefix = "unidoc_fin" if domain == "finance" else f"unidoc_{domain}"
     for idx, row in enumerate(ds):
-        if len(cases) >= limit:
+        if stratified_count is None and limit is not None and len(cases) >= limit:
             break
         raw_query = row.get("question") or row.get("query")
         if not isinstance(raw_query, str) or not raw_query.strip():
@@ -394,9 +525,9 @@ def load_unidoc_bench_finance(
 
         cases.append(
             EvalCase(
-                case_id=str(row.get("id", f"unidoc_fin_{idx}")),
+                case_id=str(row.get("id", f"{id_prefix}_{idx}")),
                 query=raw_query.strip(),
-                domain=DomainId(str(row.get("domain") or "finance")),
+                domain=DomainId(str(row.get("domain") or domain)),
                 doc_id=DocId(doc_str) if doc_str else None,
                 expected_pages=expected_pages,
                 reference_answer=str(row.get("answer") or ""),
@@ -406,9 +537,81 @@ def load_unidoc_bench_finance(
             )
         )
 
+    if stratified_count is not None:
+        cases = stratify_cases_by_answer_type(cases, stratified_count)
+    if limit is not None:
+        cases = cases[:limit]
+    return cases
+
+
+def load_unidoc_bench(
+    domains: Sequence[str],
+    *,
+    limit_per_domain: int | None = None,
+    stratified_per_domain: int | None = None,
+    include_synthetic_ood: bool = True,
+    cross_domain_ood_per_domain: int = 0,
+    doc_ids_by_domain: Mapping[str, Collection[str]] | None = None,
+) -> list[EvalCase]:
+    """Load one or more domains from HuggingFace `Salesforce/UniDoc-Bench`."""
+    if not domains:
+        raise ValueError("At least one UniDoc-Bench domain must be specified")
+    ordered_domains = tuple(dict.fromkeys(domains))
+    unknown = [d for d in ordered_domains if d not in _UNIDOC_DOMAIN_SET]
+    if unknown:
+        valid = ", ".join(UNIDOC_DOMAINS)
+        raise ValueError(
+            f"Unknown UniDoc-Bench domain(s): {', '.join(unknown)}. Valid domains: {valid}"
+        )
+
+    try:
+        datasets_mod: Any = importlib.import_module("datasets")
+    except ImportError as exc:
+        raise RuntimeError(
+            "`datasets` is required to load Salesforce/UniDoc-Bench. "
+            "Install optional extra via `uv sync --extra eval`."
+        ) from exc
+
+    in_domain_cases: list[EvalCase] = []
+    for domain in ordered_domains:
+        raw_allowed = doc_ids_by_domain.get(domain) if doc_ids_by_domain is not None else None
+        allowed_docs = set(raw_allowed) if raw_allowed is not None else None
+        in_domain_cases.extend(
+            _load_unidoc_domain_cases(
+                datasets_mod,
+                domain,
+                limit=limit_per_domain,
+                stratified_count=stratified_per_domain,
+                allowed_docs=allowed_docs,
+            )
+        )
+
+    cases: list[EvalCase] = list(in_domain_cases)
+    if cross_domain_ood_per_domain > 0:
+        cases.extend(
+            build_cross_domain_ood_cases(
+                in_domain_cases,
+                per_domain=cross_domain_ood_per_domain,
+            )
+        )
     if include_synthetic_ood:
         cases.extend(SYNTHETIC_OOD_CASES)
     return cases
+
+
+def load_unidoc_bench_finance(
+    *,
+    limit: int = 25,
+    include_synthetic_ood: bool = True,
+    doc_ids: Collection[str] | None = None,
+) -> list[EvalCase]:
+    """Load the finance subset from HuggingFace `Salesforce/UniDoc-Bench`."""
+    return load_unidoc_bench(
+        ("finance",),
+        limit_per_domain=limit,
+        include_synthetic_ood=include_synthetic_ood,
+        doc_ids_by_domain={"finance": doc_ids} if doc_ids is not None else None,
+    )
 
 
 def _score_case(
@@ -478,6 +681,7 @@ def _score_case(
         judge_rationale=verdict.rationale if verdict is not None else "",
         audit_verdict=audit_entry.verdict if audit_entry is not None else "",
         excluded_from_verified=audit_entry.exclude_from_verified if audit_entry is not None else False,
+        domain=str(case.domain),
     )
 
 
@@ -501,6 +705,52 @@ async def _grade_outcome(
     raise TypeError(f"Unsupported QueryOutcome type: {type(outcome).__name__}")
 
 
+def _aggregate_domain_metrics(results: Sequence[CaseEvalResult]) -> tuple[DomainEvalMetrics, ...]:
+    grouped: dict[str, list[CaseEvalResult]] = {}
+    for r in results:
+        if not r.domain:
+            continue
+        grouped.setdefault(r.domain, []).append(r)
+
+    domain_metrics: list[DomainEvalMetrics] = []
+    for domain_name in sorted(grouped.keys()):
+        dom_results = grouped[domain_name]
+        dom_in = [r for r in dom_results if not r.is_out_of_domain]
+        dom_ood = [r for r in dom_results if r.is_out_of_domain]
+        dom_judged = [r for r in dom_in if r.answer_correct is not None]
+        dom_latencies = [r.latency_ms for r in dom_results]
+
+        domain_metrics.append(
+            DomainEvalMetrics(
+                domain=domain_name,
+                in_domain_count=len(dom_in),
+                ood_count=len(dom_ood),
+                page_recall_at_k=(
+                    sum(1 for r in dom_in if r.page_recalled) / len(dom_in) if dom_in else 0.0
+                ),
+                full_page_recall_at_k=(
+                    sum(1 for r in dom_in if r.full_page_recalled) / len(dom_in) if dom_in else 0.0
+                ),
+                citation_grounding_rate=(
+                    sum(1 for r in dom_in if r.citation_grounded) / len(dom_in) if dom_in else 0.0
+                ),
+                ood_refusal_rate=(
+                    sum(1 for r in dom_ood if r.refused_correctly) / len(dom_ood)
+                    if dom_ood
+                    else 0.0
+                ),
+                failed_validation_count=sum(1 for r in dom_results if r.outcome_kind == "failed"),
+                p50_latency_ms=percentile(dom_latencies, 50.0),
+                answer_correctness_rate=(
+                    sum(1 for r in dom_judged if r.answer_correct) / len(dom_judged)
+                    if dom_judged
+                    else None
+                ),
+            )
+        )
+    return tuple(domain_metrics)
+
+
 async def evaluate_profile(
     profile: ProfileName,
     engine: QueryEngine,
@@ -508,6 +758,7 @@ async def evaluate_profile(
     *,
     top_k: int = 5,
     corpus_wide: bool = False,
+    cross_domain_search: bool = False,
     concurrency: int = 5,
     judge: AnswerJudge | None = None,
     audit_entries: Mapping[str, CaseAuditEntry] | None = None,
@@ -516,6 +767,8 @@ async def evaluate_profile(
 
     When `corpus_wide=True`, retrieval searches across all indexed documents in the
     case's domain (`doc_id=None`) rather than scoping to `case.doc_id`.
+    When `cross_domain_search=True`, in-domain cases also omit the domain filter
+    (`domain=None`) while OOD cases keep `case.domain`.
     """
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
@@ -523,10 +776,11 @@ async def evaluate_profile(
     sem = asyncio.Semaphore(concurrency)
 
     async def _run_case(case: EvalCase) -> CaseEvalResult:
+        filter_domain = None if (cross_domain_search and not case.is_out_of_domain) else case.domain
         filter_doc_id = None if corpus_wide else case.doc_id
         req = QueryRequest(
             query=case.query,
-            filters=SearchFilter(domain=case.domain, doc_id=filter_doc_id),
+            filters=SearchFilter(domain=filter_domain, doc_id=filter_doc_id),
             top_k=top_k,
         )
         async with sem:
@@ -590,6 +844,7 @@ async def evaluate_profile(
         verified_in_domain_count=verified_in_domain_count,
         verified_answer_correctness_rate=verified_answer_correctness,
         excluded_audit_case_count=excluded_audit_case_count,
+        by_domain=_aggregate_domain_metrics(results),
     )
 
 
@@ -600,6 +855,7 @@ async def run_ab_benchmark(
     dataset_name: str = "unidoc-bench-finance",
     top_k: int = 5,
     corpus_wide: bool = False,
+    cross_domain_search: bool = False,
     concurrency: int = 5,
     judge: AnswerJudge | None = None,
     audit_entries: Mapping[str, CaseAuditEntry] | None = None,
@@ -616,6 +872,7 @@ async def run_ab_benchmark(
                 cases,
                 top_k=top_k,
                 corpus_wide=corpus_wide,
+                cross_domain_search=cross_domain_search,
                 concurrency=concurrency,
                 judge=judge,
                 audit_entries=audit_entries,
@@ -627,18 +884,81 @@ async def run_ab_benchmark(
         generated_at_utc=datetime.now(UTC).isoformat(),
         profiles=tuple(metrics),
         corpus_wide=corpus_wide,
+        cross_domain_search=cross_domain_search,
         judge_model=judge_model,
         audit_manifest_name=audit_manifest_name,
     )
 
 
+def _render_per_domain_markdown(profiles: Sequence[ProfileEvalMetrics]) -> list[str]:
+    if not any(len(m.by_domain) > 1 for m in profiles):
+        return []
+
+    lines: list[str] = ["", "## Per-Domain Breakdown"]
+    for m in profiles:
+        if not m.by_domain:
+            continue
+        dom_has_correctness = any(d.answer_correctness_rate is not None for d in m.by_domain)
+        dom_headers = [
+            "Domain",
+            "In-Domain",
+            "OOD",
+            "Page Recall@K",
+            "Full-Page Recall@K",
+            "Citation Grounding",
+        ]
+        if dom_has_correctness:
+            dom_headers.append("Answer Correctness")
+        dom_headers.extend(["OOD Refusal", "Failed Validations", "p50 (ms)"])
+
+        lines.extend(
+            [
+                "",
+                f"### `{m.profile.value}`",
+                "",
+                "| " + " | ".join(dom_headers) + " |",
+                "| --- |" + " ---: |" * (len(dom_headers) - 1),
+            ]
+        )
+        for d in m.by_domain:
+            dom_cells = [
+                f"`{d.domain}`",
+                str(d.in_domain_count),
+                str(d.ood_count),
+                f"{d.page_recall_at_k * 100:.1f}%",
+                f"{d.full_page_recall_at_k * 100:.1f}%",
+                f"{d.citation_grounding_rate * 100:.1f}%",
+            ]
+            if dom_has_correctness:
+                dom_cells.append(
+                    f"{d.answer_correctness_rate * 100:.1f}%"
+                    if d.answer_correctness_rate is not None
+                    else "N/A"
+                )
+            dom_cells.extend(
+                [
+                    f"{d.ood_refusal_rate * 100:.1f}%",
+                    str(d.failed_validation_count),
+                    f"{d.p50_latency_ms:.1f}",
+                ]
+            )
+            lines.append("| " + " | ".join(dom_cells) + " |")
+    return lines
+
+
+def _format_scope_label(comparison: BenchmarkComparison) -> str:
+    if comparison.corpus_wide and comparison.cross_domain_search:
+        return "corpus-wide (cross-domain)"
+    if comparison.corpus_wide:
+        return "corpus-wide (all docs in domain)"
+    if comparison.cross_domain_search:
+        return "single-doc (cross-domain)"
+    return "single-doc (filtered by doc_id)"
+
+
 def render_comparison_markdown(comparison: BenchmarkComparison) -> str:
     """Render a clean Markdown A/B benchmark table suitable for `eval/results_comparison.md`."""
-    scope_label = (
-        "corpus-wide (all docs in domain)"
-        if comparison.corpus_wide
-        else "single-doc (filtered by doc_id)"
-    )
+    scope_label = _format_scope_label(comparison)
     has_correctness = any(m.answer_correctness_rate is not None for m in comparison.profiles)
     has_verified = any(m.verified_answer_correctness_rate is not None for m in comparison.profiles)
 
@@ -722,6 +1042,8 @@ def render_comparison_markdown(comparison: BenchmarkComparison) -> str:
             ]
         )
         lines.append("| " + " | ".join(cells) + " |")
+
+    lines.extend(_render_per_domain_markdown(comparison.profiles))
     lines.append("")
     return "\n".join(lines)
 
@@ -736,6 +1058,7 @@ def write_case_diagnostics_jsonl(comparison: BenchmarkComparison, path: pathlib.
             record = {
                 "profile": profile_name,
                 "case_id": case_result.case_id,
+                "domain": case_result.domain,
                 "is_out_of_domain": case_result.is_out_of_domain,
                 "answer_type": case_result.answer_type,
                 "question_type": case_result.question_type,

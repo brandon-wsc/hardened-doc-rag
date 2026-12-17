@@ -499,7 +499,7 @@ def _write_bytes_atomic(path: pathlib.Path, data: bytes) -> None:
 
 
 class DirectoryPdfPageImageStore:
-    """Renders 1-indexed PDF pages from `<pdf_dir>/<doc_id>.pdf` to PNG bytes with optional disk cache."""
+    """Renders 1-indexed PDF pages from `<pdf_dir>/<doc_id>.pdf` or nested domain subdirs to PNG bytes."""
 
     def __init__(
         self,
@@ -512,6 +512,7 @@ class DirectoryPdfPageImageStore:
         self._cache_dir = cache_dir
         self._dpi = dpi
         self._visual_cache: dict[tuple[str, int], bool] = {}
+        self._pdf_index: dict[str, pathlib.Path] | None = None
 
     def _is_valid_request(self, doc_id: str, page_number: int) -> bool:
         return bool(
@@ -522,13 +523,30 @@ class DirectoryPdfPageImageStore:
             and ".." not in doc_id
         )
 
+    def _get_pdf_index(self) -> dict[str, pathlib.Path]:
+        if self._pdf_index is not None:
+            return self._pdf_index
+        index: dict[str, pathlib.Path] = {}
+        if self._pdf_dir.is_dir():
+            for candidate in sorted(self._pdf_dir.rglob("*.pdf")):
+                if candidate.name.startswith("."):
+                    continue
+                resolved = candidate.resolve()
+                if resolved.is_relative_to(self._pdf_dir) and resolved.is_file():
+                    index.setdefault(candidate.stem, resolved)
+        self._pdf_index = index
+        return index
+
     def _resolve_pdf_path(self, doc_id: str, page_number: int) -> pathlib.Path | None:
         if not self._is_valid_request(doc_id, page_number):
             return None
-        pdf_path = (self._pdf_dir / f"{doc_id}.pdf").resolve()
-        if pdf_path.parent != self._pdf_dir or not pdf_path.is_file():
-            return None
-        return pdf_path
+        direct = (self._pdf_dir / f"{doc_id}.pdf").resolve()
+        if direct.is_relative_to(self._pdf_dir) and direct.is_file():
+            return direct
+        indexed = self._get_pdf_index().get(doc_id)
+        if indexed is not None and indexed.is_relative_to(self._pdf_dir) and indexed.is_file():
+            return indexed
+        return None
 
     def has_visual_elements(self, doc_id: str, page_number: int) -> bool:
         """Return True when the PDF page has non-trivial raster images or vector chart drawings."""
