@@ -25,6 +25,7 @@ from hardened_doc_rag.types import (
     DocId,
     DomainId,
     EmbedPurpose,
+    GroundedEvidence,
     ModelCompletionDone,
     ModelStreamChunk,
     ModelTextDelta,
@@ -259,3 +260,104 @@ async def test_idempotent_reingest_revision_cascade_and_cross_doc_duplicate(
         await cur.execute("SELECT COUNT(*) FROM document_chunks WHERE doc_id = 'integ_idem'")
         row = await cur.fetchone()
         assert row is not None and row[0] == 1
+
+
+async def test_same_doc_id_and_identical_bytes_ingest_independently_across_domains(
+    pg_pool: AsyncConnectionPool[Any],
+) -> None:
+    """Identical doc_id and bytes ingest independently across domains while dedup holds within a domain."""
+    provider = _DeterministicProvider()
+    shared_md = (
+        "## Segment Margin\n\n"
+        "Operating margin across primary reporting segments for FY2024:\n\n"
+        "| Segment | Operating Margin |\n"
+        "| --- | --- |\n"
+        "| Cloud | 31.4% |\n"
+        "| Enterprise | 22.1% |"
+    )
+    pages = {
+        "integ_shared_doc": [ExtractedRawPage(page_number=1, markdown=shared_md, parser_used="docling")],
+        "integ_shared_doc_copy": [ExtractedRawPage(page_number=1, markdown=shared_md, parser_used="docling")],
+    }
+    corpus = Corpus(
+        pg_pool,
+        provider,
+        profile=PROFILES[ProfileName.V3_HARDENED],
+        extractor=_StaticExtractor(pages),
+    )
+    await corpus.ensure_ready()
+
+    shared_bytes = b"%PDF-shared-cross-domain-v1"
+    finance_src = PdfSource(
+        doc_id=DocId("integ_shared_doc"),
+        domain=DomainId("finance"),
+        raw_bytes=shared_bytes,
+    )
+    energy_src = PdfSource(
+        doc_id=DocId("integ_shared_doc"),
+        domain=DomainId("energy"),
+        raw_bytes=shared_bytes,
+    )
+
+    fin_report = await corpus.ingest([finance_src], force_reingest=True)
+    energy_report = await corpus.ingest([energy_src])
+
+    assert fin_report.documents[0].skipped_idempotent is False
+    assert fin_report.documents[0].indexed_pages == 1
+    assert fin_report.documents[0].quarantined_pages == 0
+    assert energy_report.documents[0].skipped_idempotent is False
+    assert energy_report.documents[0].indexed_pages == 1
+    assert energy_report.documents[0].quarantined_pages == 0
+
+    reingest_energy = await corpus.ingest([energy_src], force_reingest=True)
+    assert reingest_energy.documents[0].skipped_idempotent is False
+    assert reingest_energy.documents[0].indexed_pages == 1
+    assert reingest_energy.documents[0].quarantined_pages == 0
+
+    async with pg_pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT domain, COUNT(*)
+            FROM doc_staging
+            WHERE profile = %s AND doc_id = 'integ_shared_doc' AND status = 'INDEXED'
+            GROUP BY domain
+            """,
+            (ProfileName.V3_HARDENED.value,),
+        )
+        staging_counts = {str(r[0]): int(r[1]) for r in await cur.fetchall()}
+        await cur.execute(
+            """
+            SELECT domain, COUNT(*)
+            FROM document_chunks
+            WHERE profile = %s AND doc_id = 'integ_shared_doc'
+            GROUP BY domain
+            """,
+            (ProfileName.V3_HARDENED.value,),
+        )
+        chunk_counts = {str(r[0]): int(r[1]) for r in await cur.fetchall()}
+
+    assert staging_counts == {"finance": 1, "energy": 1}
+    assert chunk_counts == {"finance": 1, "energy": 1}
+
+    fin_decision = await corpus.retrieve(
+        "What was Cloud operating margin?",
+        filters=SearchFilter(domain=DomainId("finance"), doc_id=DocId("integ_shared_doc")),
+    )
+    energy_decision = await corpus.retrieve(
+        "What was Cloud operating margin?",
+        filters=SearchFilter(domain=DomainId("energy"), doc_id=DocId("integ_shared_doc")),
+    )
+    assert isinstance(fin_decision, GroundedEvidence)
+    assert isinstance(energy_decision, GroundedEvidence)
+    assert {c.domain for c in fin_decision.chunks} == {DomainId("finance")}
+    assert {c.domain for c in energy_decision.chunks} == {DomainId("energy")}
+
+    energy_copy_src = PdfSource(
+        doc_id=DocId("integ_shared_doc_copy"),
+        domain=DomainId("energy"),
+        raw_bytes=shared_bytes,
+    )
+    dup_report = await corpus.ingest([energy_copy_src], force_reingest=True)
+    assert dup_report.documents[0].indexed_pages == 0
+    assert dup_report.documents[0].quarantined_pages == 1
+    assert dup_report.documents[0].quarantine_breakdown == {QuarantineReason.EXACT_DUPLICATE: 1}

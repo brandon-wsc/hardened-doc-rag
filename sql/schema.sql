@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS doc_staging (
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
 
     CONSTRAINT uq_staging_id_status UNIQUE (staging_id, status),
-    CONSTRAINT uq_staging_doc_page UNIQUE (profile, doc_id, page_number),
+    CONSTRAINT uq_staging_doc_page UNIQUE (profile, domain, doc_id, page_number),
 
     -- Structural quarantine invariant: QUARANTINED rows never carry cleaned_markdown
     -- and always carry a reason; non-QUARANTINED rows never carry a quarantine_reason.
@@ -39,8 +39,33 @@ CREATE TABLE IF NOT EXISTS doc_staging (
     )
 );
 
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'doc_staging'::regclass
+          AND conname = 'uq_staging_doc_page'
+          AND pg_get_constraintdef(oid) NOT LIKE '%domain%'
+    ) THEN
+        ALTER TABLE doc_staging DROP CONSTRAINT uq_staging_doc_page;
+        ALTER TABLE doc_staging ADD CONSTRAINT uq_staging_doc_page UNIQUE (profile, domain, doc_id, page_number);
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_indexes
+        WHERE schemaname = current_schema()
+          AND tablename = 'doc_staging'
+          AND indexname = 'idx_staging_exact_dedup'
+          AND indexdef NOT LIKE '%domain%'
+    ) THEN
+        DROP INDEX idx_staging_exact_dedup;
+    END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_staging_exact_dedup
-    ON doc_staging (profile, content_sha256)
+    ON doc_staging (profile, domain, content_sha256)
     WHERE status = 'INDEXED';
 
 CREATE INDEX IF NOT EXISTS idx_staging_lsh_hydration
