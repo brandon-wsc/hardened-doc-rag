@@ -191,13 +191,31 @@ class OpenAIModelProvider:
         )
 
 
+_UNSUPPORTED_STRICT_SCHEMA_KEYWORDS = frozenset(
+    {
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+        "pattern",
+        "format",
+    }
+)
+
+
 def _ensure_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Recursively enforce OpenAI/OpenRouter strict JSON Schema rules.
+    """Recursively enforce OpenAI/OpenRouter/Cohere strict JSON Schema rules.
 
     Strict mode requires every object to set `additionalProperties: false` and list
-    all property keys in `required` (including nullable fields).
+    all property keys in `required` (including nullable fields), and several strict
+    grammar backends (e.g., Cohere) reject validation-only keywords like `minLength`
+    or numeric bounds (which Pydantic v2 enforces post-parse anyway).
     """
-    out = dict(schema)
+    out = {k: v for k, v in schema.items() if k not in _UNSUPPORTED_STRICT_SCHEMA_KEYWORDS}
     if out.get("type") == "object":
         out["additionalProperties"] = False
         if "properties" in out and isinstance(out["properties"], dict):
@@ -213,6 +231,12 @@ def _ensure_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
             k: _ensure_strict_schema(v) if isinstance(v, dict) else v
             for k, v in out["$defs"].items()
         }
+    for union_key in ("anyOf", "oneOf", "allOf"):
+        if union_key in out and isinstance(out[union_key], list):
+            out[union_key] = [
+                _ensure_strict_schema(item) if isinstance(item, dict) else item
+                for item in out[union_key]
+            ]
     return out
 
 
