@@ -12,11 +12,12 @@ import pytest
 from typer.testing import CliRunner
 
 from hardened_doc_rag.cli import app as cli_app
-from hardened_doc_rag.cli import load_pdf_sources, parse_profile_list
+from hardened_doc_rag.cli import load_pdf_sources, parse_profile_list, parse_unidoc_dataset_spec
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
     SYNTHETIC_OOD_CASES,
+    UNIDOC_DOMAINS,
     BenchmarkComparison,
     CaseAuditEntry,
     CaseEvalResult,
@@ -25,11 +26,16 @@ from hardened_doc_rag.eval_harness import (
     ModelProviderAnswerJudge,
     ProfileEvalMetrics,
     _parse_gt_image_paths,
+    build_cross_domain_ood_cases,
+    discover_domain_doc_ids,
     load_audit_manifest,
     load_eval_cases_from_jsonl,
+    load_unidoc_bench,
+    load_unidoc_bench_finance,
     percentile,
     render_comparison_markdown,
     run_ab_benchmark,
+    stratify_cases_by_answer_type,
     write_case_diagnostics_jsonl,
 )
 from hardened_doc_rag.providers import make_judge_provider
@@ -510,6 +516,7 @@ class TestEvalHarness:
         expected_keys = {
             "profile",
             "case_id",
+            "domain",
             "is_out_of_domain",
             "answer_type",
             "question_type",
@@ -536,6 +543,7 @@ class TestEvalHarness:
         assert set(rows[1].keys()) == expected_keys
         assert rows[0]["profile"] == "v3_hardened"
         assert rows[0]["case_id"] == "fin_answered"
+        assert rows[0]["domain"] == "finance"
         assert rows[0]["expected_pages"] == [["fin_10k", 3]]
         assert rows[0]["retrieved_pages"] == [["fin_10k", 3]]
         assert rows[0]["cited_pages"] == [["fin_10k", 3]]
@@ -724,6 +732,239 @@ class TestEvalHarness:
         assert rows["case_sys_err"]["audit_verdict"] == "system_error"
         assert rows["case_sys_err"]["excluded_from_verified"] is False
 
+    def test_stratify_cases_by_answer_type_balances_buckets_and_remainders(self) -> None:
+        buckets = ("abstractive", "boolean", "extractive", "numerical")
+        cases = [
+            EvalCase(case_id=f"{b}_{i}", query=f"Q {b} {i}", answer_type=b)
+            for b in buckets
+            for i in range(6)
+        ]
+        selected = stratify_cases_by_answer_type(cases, 20)
+        assert len(selected) == 20
+        counts = {b: sum(1 for c in selected if c.answer_type == b) for b in buckets}
+        assert counts == {b: 5 for b in buckets}
+        assert stratify_cases_by_answer_type(cases, 20) == selected
+
+        uneven = [
+            *[EvalCase(case_id=f"a_{i}", query="qa", answer_type="a") for i in range(2)],
+            *[EvalCase(case_id=f"b_{i}", query="qb", answer_type="b") for i in range(10)],
+            *[EvalCase(case_id=f"c_{i}", query="qc", answer_type="c") for i in range(10)],
+        ]
+        uneven_sel = stratify_cases_by_answer_type(uneven, 10)
+        assert len(uneven_sel) == 10
+        assert sum(1 for c in uneven_sel if c.answer_type == "a") == 2
+        assert sum(1 for c in uneven_sel if c.answer_type == "b") == 4
+        assert sum(1 for c in uneven_sel if c.answer_type == "c") == 4
+
+        assert stratify_cases_by_answer_type(cases, 0) == []
+        assert stratify_cases_by_answer_type([], 5) == []
+
+    def test_build_cross_domain_ood_cases_round_robin_and_single_domain_noop(self) -> None:
+        single = [
+            EvalCase(case_id="fin_1", query="Q fin 1", domain=DomainId("finance")),
+            EvalCase(case_id="fin_2", query="Q fin 2", domain=DomainId("finance")),
+        ]
+        assert build_cross_domain_ood_cases(single, per_domain=2) == []
+
+        multi = [
+            EvalCase(case_id="en_1", query="Energy Q1", domain=DomainId("energy")),
+            EvalCase(case_id="en_2", query="Energy Q2", domain=DomainId("energy")),
+            EvalCase(case_id="fin_1", query="Finance Q1", domain=DomainId("finance")),
+            EvalCase(case_id="fin_2", query="Finance Q2", domain=DomainId("finance")),
+            EvalCase(case_id="leg_1", query="Legal Q1", domain=DomainId("legal")),
+            EvalCase(case_id="leg_2", query="Legal Q2", domain=DomainId("legal")),
+        ]
+        assert build_cross_domain_ood_cases(multi, per_domain=0) == []
+
+        ood = build_cross_domain_ood_cases(multi, per_domain=2)
+        assert len(ood) == 6
+        assert all(c.is_out_of_domain for c in ood)
+        by_target = {d: [c for c in ood if str(c.domain) == d] for d in ("energy", "finance", "legal")}
+        assert [c.case_id for c in by_target["energy"]] == [
+            "hard_ood_energy_from_fin_1",
+            "hard_ood_energy_from_leg_1",
+        ]
+        assert [c.case_id for c in by_target["finance"]] == [
+            "hard_ood_finance_from_en_1",
+            "hard_ood_finance_from_leg_1",
+        ]
+        assert [c.case_id for c in by_target["legal"]] == [
+            "hard_ood_legal_from_en_1",
+            "hard_ood_legal_from_fin_1",
+        ]
+
+    def test_discover_domain_doc_ids_nested_and_flat(self, tmp_path: pathlib.Path) -> None:
+        nested_root = tmp_path / "nested"
+        (nested_root / "finance").mkdir(parents=True)
+        (nested_root / "legal").mkdir(parents=True)
+        (nested_root / "finance" / "1001.pdf").write_bytes(b"%PDF")
+        (nested_root / "finance" / "._1001.pdf").write_bytes(b"appledouble")
+        (nested_root / "legal" / "2002.pdf").write_bytes(b"%PDF")
+        (nested_root / "stray.pdf").write_bytes(b"%PDF")
+
+        assert discover_domain_doc_ids(nested_root, ("finance", "legal", "energy")) == {
+            "finance": {"1001"},
+            "legal": {"2002"},
+        }
+
+        flat_root = tmp_path / "flat"
+        flat_root.mkdir()
+        (flat_root / "3003.pdf").write_bytes(b"%PDF")
+        assert discover_domain_doc_ids(flat_root, ("finance",)) == {"finance": {"3003"}}
+        assert discover_domain_doc_ids(flat_root, ("finance", "legal")) == {}
+
+    def test_load_unidoc_bench_validates_domains_stratifies_and_wraps_finance(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        with pytest.raises(ValueError, match="At least one"):
+            load_unidoc_bench(())
+        with pytest.raises(ValueError, match="Unknown UniDoc-Bench domain"):
+            load_unidoc_bench(("finance", "invalid_domain"))
+
+        fake_rows: dict[str, list[dict[str, Any]]] = {
+            "finance": [
+                {
+                    "question": "Fin Q1?",
+                    "gt_image_paths": ["images/finance/f1/f1_page_0001.png"],
+                    "answer": "A1",
+                    "answer_type": "extractive",
+                },
+                {
+                    "question": "Fin Q2?",
+                    "gt_image_paths": ["images/finance/f1/f1_page_0002.png"],
+                    "answer": "A2",
+                    "answer_type": "numerical",
+                },
+                {
+                    "question": "Fin Q3?",
+                    "gt_image_paths": ["images/finance/f_excluded/f_excluded_page_0001.png"],
+                    "answer": "A3",
+                    "answer_type": "extractive",
+                },
+            ],
+            "legal": [
+                {
+                    "question": "Legal Q1?",
+                    "gt_image_paths": ["images/legal/l1/l1_page_0001.png"],
+                    "answer": "LA1",
+                    "answer_type": "boolean",
+                },
+                {
+                    "question": "Legal Q2?",
+                    "gt_image_paths": ["images/legal/l1/l1_page_0002.png"],
+                    "answer": "LA2",
+                    "answer_type": "abstractive",
+                },
+            ],
+        }
+
+        class _FakeDatasets:
+            @staticmethod
+            def load_dataset(name: str, *, data_files: dict[str, str], split: str) -> list[dict[str, Any]]:
+                assert name == "Salesforce/UniDoc-Bench"
+                assert data_files == {split: f"data/{split}-00000-of-00001.parquet"}
+                return fake_rows[split]
+
+        monkeypatch.setattr("hardened_doc_rag.eval_harness.importlib.import_module", lambda _: _FakeDatasets)
+
+        multi = load_unidoc_bench(
+            ("finance", "legal"),
+            stratified_per_domain=2,
+            cross_domain_ood_per_domain=1,
+            include_synthetic_ood=False,
+            doc_ids_by_domain={"finance": {"f1"}, "legal": {"l1"}},
+        )
+        in_domain = [c for c in multi if not c.is_out_of_domain]
+        hard_ood = [c for c in multi if c.is_out_of_domain]
+        assert [c.case_id for c in in_domain] == [
+            "unidoc_fin_0",
+            "unidoc_fin_1",
+            "unidoc_legal_1",
+            "unidoc_legal_0",
+        ]
+        assert len(hard_ood) == 2
+        assert {c.case_id for c in hard_ood} == {
+            "hard_ood_finance_from_unidoc_legal_1",
+            "hard_ood_legal_from_unidoc_fin_0",
+        }
+
+        fin_only = load_unidoc_bench_finance(limit=1, include_synthetic_ood=False, doc_ids={"f1"})
+        assert [c.case_id for c in fin_only] == ["unidoc_fin_0"]
+
+    async def test_per_domain_metrics_cross_domain_search_and_markdown_breakdown(self) -> None:
+        class _StaticJudge:
+            async def grade(
+                self,
+                *,
+                query: str,
+                reference_answer: str,
+                candidate_answer: str,
+            ) -> JudgeVerdict:
+                _ = (query, candidate_answer)
+                return JudgeVerdict(correct=("MATCH" in reference_answer), rationale="checked")
+
+        cases = [
+            EvalCase(
+                case_id="fin_1",
+                query="What was Cloud operating margin?",
+                domain=DomainId("finance"),
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+                reference_answer="MATCH 31.4%",
+            ),
+            EvalCase(
+                case_id="leg_1",
+                query="What is the indemnity cap?",
+                domain=DomainId("legal"),
+                doc_id=DocId("fin_10k"),
+                expected_pages=(("fin_10k", 3),),
+                reference_answer="MISS",
+            ),
+            EvalCase(
+                case_id="hard_ood_legal_from_fin_1",
+                query="How do I bake sourdough bread?",
+                domain=DomainId("legal"),
+                is_out_of_domain=True,
+            ),
+        ]
+        corpus = _ProfileFakeCorpus(ProfileName.V3_HARDENED, refuse_ood=True)
+        engine = QueryEngine(cast(Corpus, corpus), _EvalProvider())
+
+        comparison = await run_ab_benchmark(
+            cases,
+            {ProfileName.V3_HARDENED: engine},
+            dataset_name="multi-domain-smoke",
+            top_k=5,
+            corpus_wide=True,
+            cross_domain_search=True,
+            judge=_StaticJudge(),
+        )
+        assert comparison.cross_domain_search is True
+        assert corpus.seen_filters == [
+            SearchFilter(domain=None, doc_id=None),
+            SearchFilter(domain=None, doc_id=None),
+            SearchFilter(domain=DomainId("legal"), doc_id=None),
+        ]
+
+        m = comparison.profiles[0]
+        assert [d.domain for d in m.by_domain] == ["finance", "legal"]
+        fin_m, leg_m = m.by_domain
+        assert fin_m.in_domain_count == 1
+        assert fin_m.ood_count == 0
+        assert fin_m.answer_correctness_rate == 1.0
+        assert leg_m.in_domain_count == 1
+        assert leg_m.ood_count == 1
+        assert leg_m.ood_refusal_rate == 1.0
+        assert leg_m.answer_correctness_rate == 0.0
+
+        md = render_comparison_markdown(comparison)
+        assert "corpus-wide (cross-domain)" in md
+        assert "## Per-Domain Breakdown" in md
+        assert "### `v3_hardened`" in md
+        assert "| `finance` |" in md
+        assert "| `legal` |" in md
+
 
 class TestEvalCli:
     def test_load_pdf_sources_skips_macos_appledouble_files(self, tmp_path: pathlib.Path) -> None:
@@ -897,3 +1138,119 @@ class TestEvalCli:
         assert "Verified Correctness" in result.output
         assert "100.0% (1/2)" in result.output
         assert "Judge Model:" in result.output
+
+    def test_parse_unidoc_dataset_spec(self) -> None:
+        assert parse_unidoc_dataset_spec("unidoc-finance") == ("finance",)
+        assert parse_unidoc_dataset_spec("unidoc-all") == UNIDOC_DOMAINS
+        assert parse_unidoc_dataset_spec("unidoc:finance, legal, finance") == ("finance", "legal")
+        assert parse_unidoc_dataset_spec("eval/custom.jsonl") is None
+
+        with pytest.raises(ValueError, match="At least one"):
+            parse_unidoc_dataset_spec("unidoc: , ")
+        with pytest.raises(ValueError, match="Unknown UniDoc-Bench domain"):
+            parse_unidoc_dataset_spec("unidoc:finance,bogus")
+
+    def test_cli_eval_unidoc_multi_domain_auto_discovers_pdfs_and_forwards_flags(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pdf_root = tmp_path / "pdfs"
+        (pdf_root / "finance").mkdir(parents=True)
+        (pdf_root / "legal").mkdir(parents=True)
+        (pdf_root / "finance" / "doc_f1.pdf").write_bytes(b"%PDF")
+        (pdf_root / "legal" / "doc_l1.pdf").write_bytes(b"%PDF")
+
+        load_calls: list[dict[str, Any]] = []
+        eval_calls: list[dict[str, Any]] = []
+
+        def _fake_load_unidoc_bench(domains: Sequence[str], **kwargs: Any) -> list[EvalCase]:
+            load_calls.append({"domains": tuple(domains), **kwargs})
+            return [EvalCase(case_id="c1", query="Q1?", domain=DomainId(domains[0]))]
+
+        async def _fake_run_eval(*args: Any, **kwargs: Any) -> BenchmarkComparison:
+            _ = args
+            eval_calls.append(dict(kwargs))
+            return BenchmarkComparison(
+                dataset_name=kwargs["dataset_name"],
+                top_k=kwargs["top_k"],
+                generated_at_utc="2026-01-01T00:00:00+00:00",
+                profiles=(),
+                corpus_wide=kwargs["corpus_wide"],
+                cross_domain_search=kwargs["cross_domain_search"],
+            )
+
+        monkeypatch.setattr("hardened_doc_rag.cli.load_unidoc_bench", _fake_load_unidoc_bench)
+        monkeypatch.setattr("hardened_doc_rag.cli._run_eval", _fake_run_eval)
+
+        runner = CliRunner()
+        res_subset = runner.invoke(
+            cli_app,
+            [
+                "eval",
+                "--dataset",
+                "unidoc:finance,legal",
+                "--pdf-dir",
+                str(pdf_root),
+                "--stratified-per-domain",
+                "4",
+                "--cross-domain-ood",
+                "2",
+                "--cross-domain-search",
+                "--profiles",
+                "v3_hardened",
+            ],
+        )
+        assert res_subset.exit_code == 0
+        assert load_calls[0] == {
+            "domains": ("finance", "legal"),
+            "limit_per_domain": None,
+            "stratified_per_domain": 4,
+            "cross_domain_ood_per_domain": 2,
+            "doc_ids_by_domain": {"finance": {"doc_f1"}, "legal": {"doc_l1"}},
+        }
+        assert eval_calls[0]["cross_domain_search"] is True
+        assert eval_calls[0]["dataset_name"] == "Salesforce/UniDoc-Bench (finance, legal)"
+
+        res_all = runner.invoke(
+            cli_app,
+            [
+                "eval",
+                "--dataset",
+                "unidoc-all",
+                "--profiles",
+                "v3_hardened",
+            ],
+        )
+        assert res_all.exit_code == 0
+        assert load_calls[1]["domains"] == UNIDOC_DOMAINS
+        assert eval_calls[1]["dataset_name"] == "Salesforce/UniDoc-Bench (all 8 domains)"
+
+    def test_synthetic_ood_cases_scoped_to_requested_domains(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeDatasets:
+            @staticmethod
+            def load_dataset(name: str, *, data_files: dict[str, str], split: str) -> list[dict[str, Any]]:
+                _ = (name, data_files)
+                return [
+                    {
+                        "id": f"unidoc_{split}_0",
+                        "question": f"What is covered in {split}?",
+                        "gt_image_paths": [f"{split}_doc_page_1.png"],
+                        "answer": "Example.",
+                        "answer_type": "text_only",
+                        "question_type": "factual_retrieval",
+                    }
+                ]
+
+        monkeypatch.setattr("hardened_doc_rag.eval_harness.importlib.import_module", lambda _: _FakeDatasets)
+
+        single_legal = load_unidoc_bench(("legal",), include_synthetic_ood=True)
+        legal_ood = [c for c in single_legal if c.is_out_of_domain]
+        assert len(legal_ood) == len(SYNTHETIC_OOD_CASES)
+        assert {str(c.domain) for c in legal_ood} == {"legal"}
+
+        two_dom = load_unidoc_bench(("legal", "healthcare"), include_synthetic_ood=True)
+        two_ood = [c for c in two_dom if c.is_out_of_domain]
+        assert [str(c.domain) for c in two_ood] == ["legal", "healthcare", "legal", "healthcare"]

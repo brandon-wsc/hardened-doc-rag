@@ -15,13 +15,15 @@ from psycopg_pool import AsyncConnectionPool
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.eval_harness import (
+    UNIDOC_DOMAINS,
     BenchmarkComparison,
     CaseAuditEntry,
     EvalCase,
     ModelProviderAnswerJudge,
+    discover_domain_doc_ids,
     load_audit_manifest,
     load_eval_cases_from_jsonl,
-    load_unidoc_bench_finance,
+    load_unidoc_bench,
     render_comparison_markdown,
     run_ab_benchmark,
     write_case_diagnostics_jsonl,
@@ -38,7 +40,7 @@ from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
 from hardened_doc_rag.web import create_app_from_env
 
-__all__ = ["app", "load_pdf_sources", "main", "parse_profile_list"]
+__all__ = ["app", "load_pdf_sources", "main", "parse_profile_list", "parse_unidoc_dataset_spec"]
 
 app = typer.Typer(
     name="hardened-rag",
@@ -181,6 +183,28 @@ def parse_profile_list(raw: str) -> list[ProfileName]:
     return profiles
 
 
+def parse_unidoc_dataset_spec(dataset: str) -> tuple[str, ...] | None:
+    """Resolve a UniDoc-Bench dataset specifier to domain names, or None for a local JSONL path."""
+    if dataset == "unidoc-finance":
+        return ("finance",)
+    if dataset == "unidoc-all":
+        return UNIDOC_DOMAINS
+    if dataset.startswith("unidoc:"):
+        raw_domains = dataset[len("unidoc:") :]
+        domains = tuple(dict.fromkeys(part.strip() for part in raw_domains.split(",") if part.strip()))
+        if not domains:
+            raise ValueError("At least one UniDoc-Bench domain must follow 'unidoc:'")
+        valid_set = set(UNIDOC_DOMAINS)
+        unknown = [d for d in domains if d not in valid_set]
+        if unknown:
+            valid = ", ".join(UNIDOC_DOMAINS)
+            raise ValueError(
+                f"Unknown UniDoc-Bench domain(s): {', '.join(unknown)}. Valid domains: {valid}"
+            )
+        return domains
+    return None
+
+
 async def _run_eval(
     cases: list[EvalCase],
     *,
@@ -188,6 +212,7 @@ async def _run_eval(
     dataset_name: str,
     top_k: int,
     corpus_wide: bool,
+    cross_domain_search: bool = False,
     concurrency: int,
     use_judge: bool,
     enable_rerank: bool = True,
@@ -235,6 +260,7 @@ async def _run_eval(
             dataset_name=dataset_name,
             top_k=top_k,
             corpus_wide=corpus_wide,
+            cross_domain_search=cross_domain_search,
             concurrency=concurrency,
             judge=judge,
             audit_entries=audit_entries,
@@ -249,7 +275,10 @@ def eval_cmd(
         str,
         typer.Option(
             "--dataset",
-            help="Path to a JSONL eval file, or 'unidoc-finance' for Salesforce/UniDoc-Bench.",
+            help=(
+                "Path to a JSONL eval file, 'unidoc-finance', 'unidoc-all', "
+                "or 'unidoc:<dom1>,<dom2>,...' for Salesforce/UniDoc-Bench."
+            ),
         ),
     ] = "unidoc-finance",
     profiles: Annotated[
@@ -263,8 +292,24 @@ def eval_cmd(
         int, typer.Option("--top-k", min=1, max=30, help="Retrieval top-K per query.")
     ] = 5,
     limit: Annotated[
-        int, typer.Option("--limit", min=1, help="Maximum in-domain cases to evaluate.")
+        int, typer.Option("--limit", min=1, help="Maximum in-domain cases to evaluate (per domain for UniDoc).")
     ] = 25,
+    stratified_per_domain: Annotated[
+        int | None,
+        typer.Option(
+            "--stratified-per-domain",
+            min=1,
+            help="Stratify up to N cases per UniDoc domain balanced across answer_type buckets.",
+        ),
+    ] = None,
+    cross_domain_ood: Annotated[
+        int,
+        typer.Option(
+            "--cross-domain-ood",
+            min=0,
+            help="Add N cross-domain Hard-OOD refusal queries per domain (requires >= 2 domains).",
+        ),
+    ] = 0,
     doc_ids: Annotated[
         str | None,
         typer.Option(
@@ -279,6 +324,13 @@ def eval_cmd(
             help="Search across all indexed documents in domain (default) vs filter by case doc_id.",
         ),
     ] = True,
+    cross_domain_search: Annotated[
+        bool,
+        typer.Option(
+            "--cross-domain-search/--domain-filtered",
+            help="Search across all domains for in-domain cases vs filter by case domain (default).",
+        ),
+    ] = False,
     concurrency: Annotated[
         int,
         typer.Option("--concurrency", min=1, max=32, help="Max concurrent eval queries per profile."),
@@ -334,14 +386,35 @@ def eval_cmd(
     try:
         parsed_profiles = parse_profile_list(profiles)
         audit_entries = load_audit_manifest(audit_file) if audit_file is not None else None
-        if dataset == "unidoc-finance":
-            doc_id_filter = (
-                {part.strip() for part in doc_ids.split(",") if part.strip()}
-                if doc_ids
-                else None
+        target_domains = parse_unidoc_dataset_spec(dataset)
+        if target_domains is not None:
+            doc_ids_by_domain: dict[str, set[str]] | None
+            if doc_ids:
+                explicit_ids = {part.strip() for part in doc_ids.split(",") if part.strip()}
+                doc_ids_by_domain = (
+                    {domain_name: explicit_ids for domain_name in target_domains}
+                    if explicit_ids
+                    else None
+                )
+            elif pdf_dir is not None:
+                discovered = discover_domain_doc_ids(pdf_dir, target_domains)
+                doc_ids_by_domain = discovered if discovered else None
+            else:
+                doc_ids_by_domain = None
+
+            cases = load_unidoc_bench(
+                target_domains,
+                limit_per_domain=None if stratified_per_domain is not None else limit,
+                stratified_per_domain=stratified_per_domain,
+                cross_domain_ood_per_domain=cross_domain_ood,
+                doc_ids_by_domain=doc_ids_by_domain,
             )
-            cases = load_unidoc_bench_finance(limit=limit, doc_ids=doc_id_filter)
-            dataset_name = "Salesforce/UniDoc-Bench (finance)"
+            if dataset == "unidoc-finance":
+                dataset_name = "Salesforce/UniDoc-Bench (finance)"
+            elif dataset == "unidoc-all":
+                dataset_name = "Salesforce/UniDoc-Bench (all 8 domains)"
+            else:
+                dataset_name = f"Salesforce/UniDoc-Bench ({', '.join(target_domains)})"
         else:
             ds_path = pathlib.Path(dataset)
             cases = load_eval_cases_from_jsonl(ds_path, limit=limit)
@@ -353,6 +426,7 @@ def eval_cmd(
                 dataset_name=dataset_name,
                 top_k=top_k,
                 corpus_wide=corpus_wide,
+                cross_domain_search=cross_domain_search,
                 concurrency=concurrency,
                 use_judge=judge,
                 enable_rerank=rerank,
