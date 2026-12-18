@@ -66,6 +66,8 @@ __all__ = [
     "ProseBlock",
     "QuarantineRecord",
     "TableBlock",
+    "build_dense_retrieval_sql",
+    "build_hybrid_retrieval_sql",
     "build_lexical_tsquery",
     "build_minhash",
     "chunk_naive_fixed",
@@ -110,22 +112,48 @@ _LEXICAL_STOPWORDS = frozenset(
 )
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
+_HNSW_ITERATIVE_SCAN_SQL = "SET LOCAL hnsw.iterative_scan = relaxed_order"
 
-_HYBRID_SQL = """
-WITH filtered AS (
-    SELECT chunk_id, doc_id, page_number, domain, has_table, content, embedding, content_tsv
-    FROM document_chunks
-    WHERE profile = %s
-      AND (%s::text IS NULL OR domain = %s)
-      AND (%s::text IS NULL OR doc_id = %s)
-      AND (%s::boolean IS NULL OR has_table = %s)
-),
-dense AS (
+
+def _build_filter_where(profile: ProfileName, filters: SearchFilter) -> tuple[str, list[Any]]:
+    """Build a dynamic WHERE clause without nullable `(%s IS NULL OR ...)` predicates."""
+    clauses = ["profile = %s"]
+    params: list[Any] = [profile.value]
+    if filters.domain is not None:
+        clauses.append("domain = %s")
+        params.append(str(filters.domain))
+    if filters.doc_id is not None:
+        clauses.append("doc_id = %s")
+        params.append(str(filters.doc_id))
+    if filters.has_table is not None:
+        clauses.append("has_table = %s")
+        params.append(filters.has_table)
+    return " AND ".join(clauses), params
+
+
+def build_hybrid_retrieval_sql(
+    *,
+    profile: ProfileName,
+    filters: SearchFilter,
+    vec_literal: str,
+    lexical_query: str,
+    candidate_k: int,
+    rrf_k: int,
+    sql_limit: int,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build hybrid RRF SQL with separate dense/lexical CTEs so HNSW and GIN indexes apply."""
+    where_sql, filter_params = _build_filter_where(profile, filters)
+    dist_expr = f"(embedding::halfvec({VECTOR_DIMENSIONS}) <=> %s::halfvec({VECTOR_DIMENSIONS}))"
+
+    if lexical_query:
+        sql = f"""
+WITH dense AS (
     SELECT
         chunk_id,
-        ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS dense_rank
-    FROM filtered
-    ORDER BY embedding <=> %s::vector ASC
+        ROW_NUMBER() OVER (ORDER BY {dist_expr} ASC) AS dense_rank
+    FROM document_chunks
+    WHERE {where_sql}
+    ORDER BY {dist_expr} ASC
     LIMIT %s
 ),
 lexical AS (
@@ -135,8 +163,8 @@ lexical AS (
         ROW_NUMBER() OVER (
             ORDER BY ts_rank_cd(content_tsv, to_tsquery('english', %s), 1 | 32) DESC
         ) AS lexical_rank
-    FROM filtered
-    WHERE %s <> ''
+    FROM document_chunks
+    WHERE {where_sql}
       AND content_tsv @@ to_tsquery('english', %s)
     ORDER BY bm25_score DESC
     LIMIT %s
@@ -155,44 +183,123 @@ combined AS (
     FULL OUTER JOIN lexical l USING (chunk_id)
 )
 SELECT
-    f.chunk_id,
-    f.doc_id,
-    f.page_number,
-    f.domain,
-    f.has_table,
-    f.content,
-    1.0 - (f.embedding <=> %s::vector) AS dense_similarity,
+    dc.chunk_id,
+    dc.doc_id,
+    dc.page_number,
+    dc.domain,
+    dc.has_table,
+    dc.content,
+    1.0 - (dc.embedding <=> %s::vector) AS dense_similarity,
     c.bm25_score,
     c.dense_rank,
     c.lexical_rank,
     c.rrf_score
 FROM combined c
-JOIN filtered f USING (chunk_id)
-ORDER BY c.rrf_score DESC, f.chunk_id ASC
+JOIN document_chunks dc USING (chunk_id)
+ORDER BY c.rrf_score DESC, dc.chunk_id ASC
 LIMIT %s;
 """
+        params: tuple[Any, ...] = (
+            vec_literal,
+            *filter_params,
+            vec_literal,
+            candidate_k,
+            lexical_query,
+            lexical_query,
+            *filter_params,
+            lexical_query,
+            candidate_k,
+            rrf_k,
+            rrf_k,
+            vec_literal,
+            sql_limit,
+        )
+        return sql, params
 
-_DENSE_ONLY_SQL = """
+    sql = f"""
+WITH dense AS (
+    SELECT
+        chunk_id,
+        ROW_NUMBER() OVER (ORDER BY {dist_expr} ASC) AS dense_rank
+    FROM document_chunks
+    WHERE {where_sql}
+    ORDER BY {dist_expr} ASC
+    LIMIT %s
+)
 SELECT
-    chunk_id,
-    doc_id,
-    page_number,
-    domain,
-    has_table,
-    content,
-    1.0 - (embedding <=> %s::vector) AS dense_similarity,
+    dc.chunk_id,
+    dc.doc_id,
+    dc.page_number,
+    dc.domain,
+    dc.has_table,
+    dc.content,
+    1.0 - (dc.embedding <=> %s::vector) AS dense_similarity,
     0.0::double precision AS bm25_score,
-    ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS dense_rank,
+    d.dense_rank,
     NULL::bigint AS lexical_rank,
-    1.0 - (embedding <=> %s::vector) AS rrf_score
-FROM document_chunks
-WHERE profile = %s
-  AND (%s::text IS NULL OR domain = %s)
-  AND (%s::text IS NULL OR doc_id = %s)
-  AND (%s::boolean IS NULL OR has_table = %s)
-ORDER BY embedding <=> %s::vector ASC
+    1.0 / (%s + d.dense_rank) AS rrf_score
+FROM dense d
+JOIN document_chunks dc USING (chunk_id)
+ORDER BY rrf_score DESC, dc.chunk_id ASC
 LIMIT %s;
 """
+    params = (
+        vec_literal,
+        *filter_params,
+        vec_literal,
+        candidate_k,
+        vec_literal,
+        rrf_k,
+        sql_limit,
+    )
+    return sql, params
+
+
+def build_dense_retrieval_sql(
+    *,
+    profile: ProfileName,
+    filters: SearchFilter,
+    vec_literal: str,
+    sql_limit: int,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build dense-only SQL using the halfvec HNSW index with exact float32 rescoring."""
+    where_sql, filter_params = _build_filter_where(profile, filters)
+    dist_expr = f"(embedding::halfvec({VECTOR_DIMENSIONS}) <=> %s::halfvec({VECTOR_DIMENSIONS}))"
+    sql = f"""
+WITH dense AS (
+    SELECT
+        chunk_id,
+        ROW_NUMBER() OVER (ORDER BY {dist_expr} ASC) AS dense_rank
+    FROM document_chunks
+    WHERE {where_sql}
+    ORDER BY {dist_expr} ASC
+    LIMIT %s
+)
+SELECT
+    dc.chunk_id,
+    dc.doc_id,
+    dc.page_number,
+    dc.domain,
+    dc.has_table,
+    dc.content,
+    1.0 - (dc.embedding <=> %s::vector) AS dense_similarity,
+    0.0::double precision AS bm25_score,
+    d.dense_rank,
+    NULL::bigint AS lexical_rank,
+    1.0 - (dc.embedding <=> %s::vector) AS rrf_score
+FROM dense d
+JOIN document_chunks dc USING (chunk_id)
+ORDER BY d.dense_rank ASC;
+"""
+    params: tuple[Any, ...] = (
+        vec_literal,
+        *filter_params,
+        vec_literal,
+        sql_limit,
+        vec_literal,
+        vec_literal,
+    )
+    return sql, params
 
 _ADJACENT_PAGES_SQL = """
 SELECT chunk_id, doc_id, page_number, domain, has_table, content
@@ -1605,54 +1712,28 @@ class Corpus:
         embeddings = await self._provider.embed([query], purpose="query")
         vec_literal = _format_vector_literal(embeddings[0])
 
-        domain_val = str(filters.domain) if filters.domain is not None else None
-        doc_val = str(filters.doc_id) if filters.doc_id is not None else None
+        if self._profile.use_hybrid_rrf:
+            lexical_query = build_lexical_tsquery(query)
+            sql, params = build_hybrid_retrieval_sql(
+                profile=self._profile.name,
+                filters=filters,
+                vec_literal=vec_literal,
+                lexical_query=lexical_query,
+                candidate_k=candidate_k,
+                rrf_k=self._profile.rrf_k,
+                sql_limit=sql_limit,
+            )
+        else:
+            sql, params = build_dense_retrieval_sql(
+                profile=self._profile.name,
+                filters=filters,
+                vec_literal=vec_literal,
+                sql_limit=sql_limit,
+            )
 
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            if self._profile.use_hybrid_rrf:
-                lexical_query = build_lexical_tsquery(query)
-                await cur.execute(
-                    _HYBRID_SQL,
-                    (
-                        self._profile.name.value,
-                        domain_val,
-                        domain_val,
-                        doc_val,
-                        doc_val,
-                        filters.has_table,
-                        filters.has_table,
-                        vec_literal,
-                        vec_literal,
-                        candidate_k,
-                        lexical_query,
-                        lexical_query,
-                        lexical_query,
-                        lexical_query,
-                        candidate_k,
-                        self._profile.rrf_k,
-                        self._profile.rrf_k,
-                        vec_literal,
-                        sql_limit,
-                    ),
-                )
-            else:
-                await cur.execute(
-                    _DENSE_ONLY_SQL,
-                    (
-                        vec_literal,
-                        vec_literal,
-                        vec_literal,
-                        self._profile.name.value,
-                        domain_val,
-                        domain_val,
-                        doc_val,
-                        doc_val,
-                        filters.has_table,
-                        filters.has_table,
-                        vec_literal,
-                        sql_limit,
-                    ),
-                )
+            await cur.execute(_HNSW_ITERATIVE_SCAN_SQL)
+            await cur.execute(sql, params)
             rows = await cur.fetchall()
 
         chunks = [

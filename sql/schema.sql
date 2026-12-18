@@ -102,8 +102,22 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     CONSTRAINT uq_chunk_order UNIQUE (staging_id, chunk_index)
 );
 
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_indexes
+        WHERE schemaname = current_schema()
+          AND tablename = 'document_chunks'
+          AND indexname = 'idx_chunks_embedding_hnsw'
+          AND indexdef NOT LIKE '%halfvec%'
+    ) THEN
+        DROP INDEX idx_chunks_embedding_hnsw;
+    END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw
-    ON document_chunks USING hnsw (embedding vector_cosine_ops)
+    ON document_chunks USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops)
     WITH (m = 16, ef_construction = 64);
 
 CREATE INDEX IF NOT EXISTS idx_chunks_tsv_gin

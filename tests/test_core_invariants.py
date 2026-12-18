@@ -16,6 +16,8 @@ from hardened_doc_rag.corpus import (
     DiskCachedPdfExtractor,
     DiskCachedVisualDescriber,
     ExtractedRawPage,
+    build_dense_retrieval_sql,
+    build_hybrid_retrieval_sql,
     build_lexical_tsquery,
     build_minhash,
     chunk_preserving_tables,
@@ -46,6 +48,7 @@ from hardened_doc_rag.types import (
     RefusedRetrieval,
     RelevanceThresholds,
     ScoredChunk,
+    SearchFilter,
     Sha256Hex,
     StagingId,
 )
@@ -610,3 +613,54 @@ class TestGenerationContractsAndConfig:
         assert policy.max_consecutive_whitespace == 300
         assert policy.retry_temperature == 0.35
         assert policy.retry_frequency_penalty == 0.4
+
+
+class TestDynamicRetrievalSqlBuilders:
+    def test_hybrid_sql_omits_shared_filtered_cte_and_nullable_predicates(self) -> None:
+        sql, params = build_hybrid_retrieval_sql(
+            profile=ProfileName.V3_HARDENED,
+            filters=SearchFilter(domain=DomainId("finance"), has_table=True),
+            vec_literal="[0.1,0.2]",
+            lexical_query="cloud | margin",
+            candidate_k=24,
+            rrf_k=60,
+            sql_limit=48,
+        )
+        assert "WITH filtered AS" not in sql
+        assert "IS NULL OR" not in sql
+        assert "embedding::halfvec(1536) <=> %s::halfvec(1536)" in sql
+        assert "1.0 - (dc.embedding <=> %s::vector) AS dense_similarity" in sql
+        assert "domain = %s" in sql
+        assert "has_table = %s" in sql
+        assert "doc_id = %s" not in sql
+        assert sql.count("%s") == len(params)
+
+    def test_hybrid_sql_skips_lexical_cte_when_tsquery_is_empty(self) -> None:
+        sql, params = build_hybrid_retrieval_sql(
+            profile=ProfileName.V3_HARDENED,
+            filters=SearchFilter(domain=DomainId("finance")),
+            vec_literal="[0.1,0.2]",
+            lexical_query="",
+            candidate_k=24,
+            rrf_k=60,
+            sql_limit=48,
+        )
+        assert "lexical AS" not in sql
+        assert "to_tsquery" not in sql
+        assert "embedding::halfvec(1536) <=> %s::halfvec(1536)" in sql
+        assert sql.count("%s") == len(params)
+
+    def test_dense_sql_uses_halfvec_index_and_dynamic_filters(self) -> None:
+        sql, params = build_dense_retrieval_sql(
+            profile=ProfileName.V1_NAIVE,
+            filters=SearchFilter(domain=DomainId("finance"), doc_id=DocId("10k")),
+            vec_literal="[0.1,0.2]",
+            sql_limit=8,
+        )
+        assert "IS NULL OR" not in sql
+        assert "embedding::halfvec(1536) <=> %s::halfvec(1536)" in sql
+        assert "1.0 - (dc.embedding <=> %s::vector) AS dense_similarity" in sql
+        assert "domain = %s" in sql
+        assert "doc_id = %s" in sql
+        assert "has_table = %s" not in sql
+        assert sql.count("%s") == len(params)

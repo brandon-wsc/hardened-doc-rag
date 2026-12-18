@@ -1394,7 +1394,8 @@ class TestCorpusReranking:
 
         assert isinstance(decision, GroundedEvidence)
         # top_k=2 -> candidate_k=24 -> sql_limit=48
-        assert pool.captured_params[0][-1] == 48
+        assert pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
+        assert pool.captured_params[1][-1] == 48
         assert reranker.calls == [("What was Cloud margin?", ["chunk-0", "chunk-1", "chunk-2"], 2)]
         assert [c.content for c in decision.chunks] == ["chunk-2", "chunk-0"]
         assert [c.rerank_score for c in decision.chunks] == [0.97, 0.84]
@@ -1421,7 +1422,8 @@ class TestCorpusReranking:
         decision = await corpus.retrieve("What was Cloud margin?", top_k=2)
 
         assert isinstance(decision, GroundedEvidence)
-        assert pool.captured_params[0][-1] == 2
+        assert pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
+        assert pool.captured_params[1][-1] == 2
         assert len(reranker.calls) == 0
         assert [c.content for c in decision.chunks] == ["chunk-0", "chunk-1"]
         assert all(c.rerank_score is None for c in decision.chunks)
@@ -1500,7 +1502,8 @@ class TestCorpusReranking:
         assert "0.0300" in outcome.refusal_message
         assert "0.05" in outcome.refusal_message
         assert provider.stream_calls == 0
-        assert len(pool.captured_sql) == 1
+        assert len(pool.captured_sql) == 2
+        assert pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
         assert reader.calls == []
         assert store.requested == []
 
@@ -1942,8 +1945,9 @@ class TestAdjacentPageExpansion:
         assert decision.chunks[4].dense_similarity == 0.0
         assert decision.chunks[4].bm25_score == 0.0
         assert decision.chunks[4].rrf_score == 0.0
-        assert len(pool.captured_sql) == 2
-        assert pool.captured_params[1] == (
+        assert pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
+        assert len(pool.captured_sql) == 3
+        assert pool.captured_params[2] == (
             "v3_hardened",
             "10k",
             [6, 7, 9],
@@ -1973,7 +1977,8 @@ class TestAdjacentPageExpansion:
             top_k=2,
         )
         assert isinstance(decision, GroundedEvidence)
-        assert pool.captured_params[1] == (
+        assert pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
+        assert pool.captured_params[2] == (
             "v3_hardened",
             "10k",
             [4, 6],
@@ -1998,7 +2003,8 @@ class TestAdjacentPageExpansion:
         )
         ood_decision = await ood_corpus.retrieve("Best pasta recipe?", top_k=2)
         assert isinstance(ood_decision, RefusedRetrieval)
-        assert len(ood_pool.captured_sql) == 1
+        assert len(ood_pool.captured_sql) == 2
+        assert ood_pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
 
         v2_rows = [
             _sql_row(doc_id="10k", page=2, content="p2-main", dense=0.81, bm25=0.42, rrf=0.032),
@@ -2015,7 +2021,8 @@ class TestAdjacentPageExpansion:
         v2_decision = await v2_corpus.retrieve("Revenue margin?", top_k=2)
         assert isinstance(v2_decision, GroundedEvidence)
         assert [c.content for c in v2_decision.chunks] == ["p2-main"]
-        assert len(v2_pool.captured_sql) == 1
+        assert len(v2_pool.captured_sql) == 2
+        assert v2_pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
 
     async def test_adjacent_sql_exception_fails_open_cleanly(self) -> None:
         rows = [
@@ -2035,4 +2042,5 @@ class TestAdjacentPageExpansion:
 
         assert isinstance(decision, GroundedEvidence)
         assert [c.content for c in decision.chunks] == ["p3-main", "p2-pool"]
-        assert len(pool.captured_sql) == 2
+        assert len(pool.captured_sql) == 3
+        assert pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
