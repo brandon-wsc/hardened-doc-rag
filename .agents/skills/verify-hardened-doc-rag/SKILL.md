@@ -83,7 +83,7 @@ Tear down **only** the verification compose project and its volume — never tou
 COMPOSE_PROJECT_NAME=hardened-rag-verify docker compose down -v
 ```
 
-If a manual Chainlit import created a stray `.chainlit/` directory in the repo root, remove it (`rm -rf .chainlit`); the harness itself keeps Chainlit state in its temp scratch dir. The harness terminates every `hardened-rag serve` child it spawns; never kill processes by name.
+Never delete the whole `.chainlit/` directory — `.chainlit/config.toml` is tracked in git (it disables Chainlit's unsupported file upload). If a manual Chainlit run left untracked runtime artifacts there (e.g. `translations/`, `.langchain.db`), remove only those untracked files (`git clean -fdX .chainlit/`) or restore the config with `git checkout -- .chainlit/config.toml`; the harness itself keeps Chainlit state in its temp scratch dir. The harness terminates every `hardened-rag serve` child it spawns; never kill processes by name.
 
 Confirm evidence survives teardown:
 
