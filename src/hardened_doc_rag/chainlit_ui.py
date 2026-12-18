@@ -4,8 +4,9 @@ Pure formatting helpers stay importable without Chainlit installed so unit tests
 verify starters, retrieval step traces, and citation card formatting offline.
 """
 
-from __future__ import annotations
-
+# Deliberately no `from __future__ import annotations`: Chainlit's `load_module` executes
+# this file before registering it in `sys.modules`, and Python 3.12's dataclasses resolve
+# stringified field annotations through `sys.modules[cls.__module__]`.
 import importlib
 from dataclasses import dataclass
 from typing import Any
@@ -139,6 +140,13 @@ def _register_chainlit_handlers() -> None:
         if not session_id:
             return None
         return cl.User(identifier=session_id, metadata={"role": "demo_visitor"})
+
+    @cl.data_layer
+    def data_layer_callback() -> Any:
+        # The RAG service owns the DATABASE_URL schema. Returning None stops Chainlit
+        # from treating DATABASE_URL as a Chainlit data-layer database (which would
+        # import asyncpg and run Chainlit's persistence migrations against our tables).
+        return None
 
     @cl.set_starters
     async def set_starters() -> list[Any]:

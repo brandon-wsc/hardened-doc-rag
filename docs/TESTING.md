@@ -31,7 +31,7 @@
 ## 3. Live-Surface Self-Harness (`.agents/skills/verify-hardened-doc-rag/`)
 
 - **Scope**: Agent-drivable verification skill that launches an isolated container, runs `doctor`, drives live user-facing flows, and emits durable proof artifacts (`proof.json` + `summary.md`) outside container volumes.
-- **Evolution**: Currently covers Core + Docker Postgres; expands to cover FastAPI HTTP/SSE, Chainlit UI, and CLI once Application Slice 2 lands.
+- **Coverage**: Core quarantine/FK, hybrid retrieval + deterministic refusal, idempotent re-ingestion, FastAPI Magic Link HTTP/SSE/rate-limit, live CLI flow (`ingest` / `eval` / `serve`), and the mounted Chainlit UI over HTTP + Socket.IO. Requires `uv sync --frozen --extra ui`.
 
 ## Mechanical Gates
 

@@ -1123,6 +1123,7 @@ eval = [
 ]
 ui = [
     { name = "chainlit" },
+    { name = "traceloop-sdk" },
 ]
 
 [package.dev-dependencies]
@@ -1149,6 +1150,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "pymupdf", specifier = ">=1.25.0" },
+    { name = "traceloop-sdk", marker = "extra == 'ui'", specifier = ">=0.64.1" },
     { name = "typer", specifier = ">=0.15.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
 ]
@@ -4530,7 +4532,7 @@ wheels = [
 
 [[package]]
 name = "traceloop-sdk"
-version = "0.64.0"
+version = "0.64.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -4586,9 +4588,9 @@ dependencies = [
     { name = "requests" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/00/d5/f53730246cafb514ee01a3ecf80ace705b45f7d557a1231d17bd111219db/traceloop_sdk-0.64.0.tar.gz", hash = "sha256:d6b8dd396cda7fd8b2f1c71c52737f22b1ea77b33197c84938a42bd558db5179", size = 383656, upload-time = "2026-12-10T07:46:52.132Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b5/b2/68f8bedfe3d47dbe74112f74b76e914edca05a6f8bc3f462acad12682c47/traceloop_sdk-0.64.1.tar.gz", hash = "sha256:85d08dcf5cd720b52afc7e0c5cff610118e4c56d3a6423d559f111c4a7dda499", size = 386127, upload-time = "2026-12-14T14:32:24.754Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fc/0c/ff49a2830996d40968e96f174009930710de287d00e3713cd04cc1813214/traceloop_sdk-0.64.0-py3-none-any.whl", hash = "sha256:00365e392740b6c9936b6e51ef06e0bf85a8301fe74b9253d850c05ac29df74f", size = 94226, upload-time = "2026-12-10T07:46:50.666Z" },
+    { url = "https://files.pythonhosted.org/packages/57/49/b2a7bd5af34af9a6a1ca8a76f5e9a871fa262e3fd8e9c516494e2d89e6fe/traceloop_sdk-0.64.1-py3-none-any.whl", hash = "sha256:325d1d4b79d76ae43c373dadb675c7b6fe42654eaf91cd81caa6e58640940652", size = 95190, upload-time = "2026-12-14T14:32:22.81Z" },
 ]
 
 [[package]]
