@@ -16,15 +16,25 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    RateLimitError,
+)
 
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.types import (
     ChatMessage,
     EmbedPurpose,
+    FinishReason,
+    GenerationOptions,
     ModelCompletionDone,
     ModelStreamChunk,
     ModelTextDelta,
+    ProviderError,
+    ProviderErrorKind,
     RerankResult,
     Vector,
 )
@@ -35,6 +45,7 @@ __all__ = [
     "OpenAIQueryVisualReader",
     "OpenAIVisionDescriber",
     "OpenRouterReranker",
+    "make_fallback_providers",
     "make_judge_provider",
     "make_page_image_store",
     "make_provider",
@@ -68,6 +79,123 @@ _VLM_SYSTEM_PROMPT = (
 )
 
 
+def _resolve_reasoning_effort(
+    options: GenerationOptions | None,
+    *,
+    disable_reasoning: bool,
+) -> str | None:
+    if options is not None and options.reasoning_effort is not None:
+        return options.reasoning_effort
+    return "none" if disable_reasoning else None
+
+
+def _has_reasoning_heartbeat(delta_obj: object) -> bool:
+    return bool(
+        getattr(delta_obj, "reasoning", None) or getattr(delta_obj, "reasoning_content", None)
+    )
+
+
+def _advance_whitespace_count(
+    delta_text: str,
+    consecutive: int,
+    *,
+    limit: int,
+    model_id: str,
+) -> int:
+    for ch in delta_text:
+        if ch.isspace():
+            consecutive += 1
+            if consecutive > limit:
+                raise ProviderError(
+                    f"Aborted runaway whitespace degeneration after "
+                    f"{consecutive} consecutive whitespace chars",
+                    kind=ProviderErrorKind.RUNAWAY_WHITESPACE,
+                    retryable=True,
+                    provider_model=model_id,
+                )
+        else:
+            consecutive = 0
+    return consecutive
+
+
+def _map_finish_reason(raw: str | None) -> FinishReason:
+    if raw is None:
+        return FinishReason.STOP
+    mapping = {
+        "stop": FinishReason.STOP,
+        "length": FinishReason.LENGTH,
+        "content_filter": FinishReason.CONTENT_FILTER,
+        "tool_calls": FinishReason.TOOL_CALLS,
+    }
+    return mapping.get(raw.strip().lower(), FinishReason.UNKNOWN)
+
+
+def _translate_provider_error(exc: Exception, *, model_id: str) -> ProviderError:
+    if isinstance(exc, ProviderError):
+        return exc
+    if isinstance(exc, RateLimitError):
+        return ProviderError(
+            str(exc),
+            kind=ProviderErrorKind.RATE_LIMITED,
+            retryable=True,
+            status_code=getattr(exc, "status_code", 429),
+            provider_model=model_id,
+        )
+    if isinstance(exc, (APITimeoutError, httpx.TimeoutException)):
+        return ProviderError(
+            str(exc),
+            kind=ProviderErrorKind.TIMEOUT,
+            retryable=True,
+            provider_model=model_id,
+        )
+    if isinstance(exc, (APIConnectionError, httpx.TransportError)):
+        return ProviderError(
+            str(exc),
+            kind=ProviderErrorKind.CONNECTION,
+            retryable=True,
+            provider_model=model_id,
+        )
+    if isinstance(exc, APIStatusError):
+        status = getattr(exc, "status_code", None)
+        if status == 429:
+            return ProviderError(
+                str(exc),
+                kind=ProviderErrorKind.RATE_LIMITED,
+                retryable=True,
+                status_code=status,
+                provider_model=model_id,
+            )
+        if status == 408:
+            return ProviderError(
+                str(exc),
+                kind=ProviderErrorKind.TIMEOUT,
+                retryable=True,
+                status_code=status,
+                provider_model=model_id,
+            )
+        if status is not None and status >= 500:
+            return ProviderError(
+                str(exc),
+                kind=ProviderErrorKind.SERVER_ERROR,
+                retryable=True,
+                status_code=status,
+                provider_model=model_id,
+            )
+        return ProviderError(
+            str(exc),
+            kind=ProviderErrorKind.CLIENT_REJECTED,
+            retryable=False,
+            status_code=status,
+            provider_model=model_id,
+        )
+    return ProviderError(
+        str(exc),
+        kind=ProviderErrorKind.UNKNOWN,
+        retryable=False,
+        provider_model=model_id,
+    )
+
+
 class OpenAIModelProvider:
     """Narrow ModelProvider backed by openai.AsyncOpenAI (OpenRouter or OpenAI)."""
 
@@ -84,14 +212,20 @@ class OpenAIModelProvider:
         embed_batch_size: int = 64,
         timeout_seconds: float = 60.0,
         max_tokens: int = 8192,
+        disable_reasoning: bool = False,
+        max_consecutive_whitespace: int = 256,
     ) -> None:
         if not api_key:
             raise ValueError("OPENAI_API_KEY must be set")
+        if max_consecutive_whitespace < 16:
+            raise ValueError("max_consecutive_whitespace must be >= 16")
         self._llm_model = llm_model
         self._embedding_model = embedding_model
         self._dimensions = dimensions
         self._embed_batch_size = embed_batch_size
         self._max_tokens = max_tokens
+        self._disable_reasoning = disable_reasoning
+        self._max_consecutive_whitespace = max_consecutive_whitespace
 
         self._chat_client = AsyncOpenAI(
             api_key=api_key,
@@ -117,6 +251,26 @@ class OpenAIModelProvider:
     def llm_model(self) -> str:
         return self._llm_model
 
+    @property
+    def model_id(self) -> str:
+        return self._llm_model
+
+    def with_model(self, llm_model: str) -> OpenAIModelProvider:
+        """Return a sibling adapter sharing HTTP clients for a fallback model."""
+        if not llm_model:
+            raise ValueError("llm_model must be non-empty")
+        sibling = type(self).__new__(type(self))
+        sibling._llm_model = llm_model
+        sibling._embedding_model = self._embedding_model
+        sibling._dimensions = self._dimensions
+        sibling._embed_batch_size = self._embed_batch_size
+        sibling._max_tokens = self._max_tokens
+        sibling._disable_reasoning = self._disable_reasoning
+        sibling._max_consecutive_whitespace = self._max_consecutive_whitespace
+        sibling._chat_client = self._chat_client
+        sibling._embed_client = self._embed_client
+        return sibling
+
     async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
         """Embed text batches via /embeddings (OpenRouter / OpenAI compatible)."""
         _ = purpose  # OpenAI-compatible embeddings endpoint does not separate task_type
@@ -126,11 +280,14 @@ class OpenAIModelProvider:
         vectors: list[Vector] = []
         for start in range(0, len(texts), self._embed_batch_size):
             batch = list(texts[start : start + self._embed_batch_size])
-            resp = await self._embed_client.embeddings.create(
-                model=self._embedding_model,
-                input=batch,
-                dimensions=self._dimensions,
-            )
+            try:
+                resp = await self._embed_client.embeddings.create(
+                    model=self._embedding_model,
+                    input=batch,
+                    dimensions=self._dimensions,
+                )
+            except Exception as exc:
+                raise _translate_provider_error(exc, model_id=self._embedding_model) from exc
             ordered = sorted(resp.data, key=lambda item: item.index)
             for item in ordered:
                 vec = tuple(float(x) for x in item.embedding)
@@ -141,13 +298,13 @@ class OpenAIModelProvider:
                 vectors.append(vec)
         return vectors
 
-    async def stream_structured(
+    def _build_stream_kwargs(
         self,
         messages: Sequence[ChatMessage],
         *,
         json_schema: dict[str, Any],
-    ) -> AsyncIterator[ModelStreamChunk]:
-        """Stream JSON constrained by json_schema via chat.completions (OpenRouter compatible)."""
+        options: GenerationOptions | None,
+    ) -> dict[str, Any]:
         wire_messages: list[dict[str, str]] = [
             {"role": m.role, "content": m.content} for m in messages
         ]
@@ -159,35 +316,82 @@ class OpenAIModelProvider:
                 "schema": _ensure_strict_schema(json_schema),
             },
         }
-        stream = await self._chat_client.chat.completions.create(
-            model=self._llm_model,
-            messages=wire_messages,  # type: ignore[arg-type]
-            response_format=response_format,  # type: ignore[arg-type]
-            temperature=0.0,
-            max_tokens=self._max_tokens,
-            stream=True,
-            stream_options={"include_usage": True},
+        kwargs: dict[str, Any] = {
+            "model": self._llm_model,
+            "messages": wire_messages,
+            "response_format": response_format,
+            "temperature": options.temperature if options is not None else 0.0,
+            "max_tokens": self._max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if options is not None and options.frequency_penalty != 0.0:
+            kwargs["frequency_penalty"] = options.frequency_penalty
+        effective_reasoning = _resolve_reasoning_effort(
+            options,
+            disable_reasoning=self._disable_reasoning,
         )
+        if effective_reasoning is not None:
+            kwargs["extra_body"] = {"reasoning": {"effort": effective_reasoning}}
+        return kwargs
+
+    async def stream_structured(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
+    ) -> AsyncIterator[ModelStreamChunk]:
+        """Stream JSON constrained by json_schema via chat.completions (OpenRouter compatible)."""
+        kwargs = self._build_stream_kwargs(messages, json_schema=json_schema, options=options)
 
         parts: list[str] = []
         input_tokens = 0
         output_tokens = 0
+        consecutive_whitespace = 0
+        finish_reason = FinishReason.STOP
+        stream: Any = None
 
-        async for chunk in stream:
-            if chunk.usage is not None:
-                input_tokens = int(chunk.usage.prompt_tokens or 0)
-                output_tokens = int(chunk.usage.completion_tokens or 0)
-            if not chunk.choices:
-                continue
-            delta_text = chunk.choices[0].delta.content
-            if delta_text:
-                parts.append(delta_text)
-                yield ModelTextDelta(delta=delta_text)
+        try:
+            stream = await self._chat_client.chat.completions.create(**kwargs)
+            async for chunk in stream:
+                if chunk.usage is not None:
+                    input_tokens = int(chunk.usage.prompt_tokens or 0)
+                    output_tokens = int(chunk.usage.completion_tokens or 0)
+                if not chunk.choices:
+                    continue
+                raw_finish = chunk.choices[0].finish_reason
+                if raw_finish is not None:
+                    finish_reason = _map_finish_reason(raw_finish)
+                delta_obj = chunk.choices[0].delta
+                delta_text = delta_obj.content
+                if delta_text:
+                    consecutive_whitespace = _advance_whitespace_count(
+                        delta_text,
+                        consecutive_whitespace,
+                        limit=self._max_consecutive_whitespace,
+                        model_id=self._llm_model,
+                    )
+                    parts.append(delta_text)
+                    yield ModelTextDelta(delta=delta_text)
+                elif _has_reasoning_heartbeat(delta_obj):
+                    yield ModelTextDelta(delta="")
+        except asyncio.CancelledError:
+            raise
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise _translate_provider_error(exc, model_id=self._llm_model) from exc
+        finally:
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    await stream.close()
 
         yield ModelCompletionDone(
             raw_json="".join(parts),
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            finish_reason=finish_reason,
         )
 
 
@@ -249,7 +453,23 @@ def make_provider(settings: AppSettings) -> OpenAIModelProvider:
         dimensions=settings.embedding_dimensions,
         embedding_api_key=settings.resolved_embedding_api_key,
         embedding_base_url=settings.resolved_embedding_base_url,
+        timeout_seconds=settings.llm_timeout_seconds,
+        max_tokens=settings.llm_max_tokens,
+        disable_reasoning=settings.disable_reasoning_tokens,
+        max_consecutive_whitespace=settings.gen_max_consecutive_whitespace,
     )
+
+
+def make_fallback_providers(
+    settings: AppSettings,
+    *,
+    share_from: OpenAIModelProvider | None = None,
+) -> tuple[OpenAIModelProvider, ...]:
+    models = settings.resolved_fallback_llm_models
+    if not models:
+        return ()
+    base = share_from if share_from is not None else make_provider(settings)
+    return tuple(base.with_model(model) for model in models)
 
 
 def make_judge_provider(settings: AppSettings) -> OpenAIModelProvider:
@@ -261,6 +481,10 @@ def make_judge_provider(settings: AppSettings) -> OpenAIModelProvider:
         dimensions=settings.embedding_dimensions,
         embedding_api_key=settings.resolved_embedding_api_key,
         embedding_base_url=settings.resolved_embedding_base_url,
+        timeout_seconds=settings.llm_timeout_seconds,
+        max_tokens=settings.llm_max_tokens,
+        disable_reasoning=False,
+        max_consecutive_whitespace=settings.gen_max_consecutive_whitespace,
     )
 
 
@@ -626,10 +850,11 @@ class OpenAIQueryVisualReader:
         api_key: str,
         base_url: str,
         vlm_model: str,
-        timeout_seconds: float = 90.0,
+        timeout_seconds: float = 20.0,
         max_tokens: int = 2048,
-        max_retries: int = 4,
+        max_retries: int = 0,
         retry_base_seconds: float = 2.0,
+        disable_reasoning: bool = False,
     ) -> None:
         if not api_key:
             raise ValueError("VLM API key (VLM_API_KEY or OPENAI_API_KEY) must be set")
@@ -639,6 +864,7 @@ class OpenAIQueryVisualReader:
         self._max_tokens = max_tokens
         self._max_retries = max(0, max_retries)
         self._retry_base_seconds = retry_base_seconds
+        self._disable_reasoning = disable_reasoning
         self._client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
@@ -685,26 +911,30 @@ class OpenAIQueryVisualReader:
             {"role": "system", "content": _QUERY_VLM_SYSTEM_PROMPT},
             {"role": "user", "content": content_parts},
         ]
+        kwargs: dict[str, Any] = {
+            "model": self._vlm_model,
+            "temperature": 0.0,
+            "max_tokens": self._max_tokens,
+            "messages": messages,
+        }
+        if self._disable_reasoning:
+            kwargs["extra_body"] = {"reasoning": {"effort": "none"}}
 
-        last_exc: Exception | None = None
+        last_err: ProviderError | None = None
         for attempt in range(self._max_retries + 1):
             try:
-                resp = await self._client.chat.completions.create(
-                    model=self._vlm_model,
-                    temperature=0.0,
-                    max_tokens=self._max_tokens,
-                    messages=messages,  # type: ignore[arg-type]
-                )
+                resp = await self._client.chat.completions.create(**kwargs)
                 if not resp.choices:
                     return ""
                 return (resp.choices[0].message.content or "").strip()
-            except (RateLimitError, APITimeoutError, APIConnectionError) as exc:
-                last_exc = exc
-                if attempt >= self._max_retries:
-                    raise
+            except Exception as exc:
+                err = _translate_provider_error(exc, model_id=self._vlm_model)
+                last_err = err
+                if not err.retryable or attempt >= self._max_retries:
+                    raise err from exc
                 await asyncio.sleep(self._retry_base_seconds * (2**attempt))
-        if last_exc is not None:
-            raise last_exc
+        if last_err is not None:
+            raise last_err
         return ""
 
 
@@ -716,6 +946,8 @@ def make_query_visual_reader(settings: AppSettings) -> OpenAIQueryVisualReader |
         api_key=settings.resolved_vlm_api_key,
         base_url=settings.resolved_vlm_base_url,
         vlm_model=settings.query_vlm_model,
+        timeout_seconds=settings.query_vlm_timeout_seconds,
+        disable_reasoning=settings.disable_reasoning_tokens,
     )
 
 

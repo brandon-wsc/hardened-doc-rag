@@ -5,7 +5,7 @@ from __future__ import annotations
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from hardened_doc_rag.types import VECTOR_DIMENSIONS, RelevanceThresholds
+from hardened_doc_rag.types import VECTOR_DIMENSIONS, GenerationPolicy, RelevanceThresholds
 
 
 class AppSettings(BaseSettings):
@@ -25,6 +25,10 @@ class AppSettings(BaseSettings):
     openai_api_key: str = Field(default="")
     openai_base_url: str = Field(default="https://openrouter.ai/api/v1")
     llm_model: str = Field(default="deepseek/deepseek-v4.1-flash-1017")
+    fallback_llm_models: str = Field(default="")
+    disable_reasoning_tokens: bool = Field(default=True)
+    llm_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    llm_max_tokens: int = Field(default=8192, ge=256)
 
     # Optional separate LLM-as-a-Judge endpoint/model (falls back to generator LLM settings)
     judge_api_key: str | None = Field(default=None)
@@ -65,6 +69,21 @@ class AppSettings(BaseSettings):
     lexical_rescue_min_bm25: float = Field(default=0.28, ge=0.0)
     min_rerank_score: float = Field(default=0.05, ge=0.0, le=1.0)
 
+    # Generator fault-tolerance & tail-latency policy
+    gen_total_deadline_seconds: float = Field(default=60.0, gt=0.0)
+    gen_ttft_timeout_seconds: float = Field(default=10.0, gt=0.0)
+    gen_chunk_timeout_seconds: float = Field(default=8.0, gt=0.0)
+    gen_attempt_timeout_seconds: float = Field(default=25.0, gt=0.0)
+    gen_hedge_delay_seconds: float | None = Field(default=3.5, gt=0.0)
+    query_vlm_budget_seconds: float = Field(default=20.0, gt=0.0)
+    query_vlm_timeout_seconds: float = Field(default=20.0, gt=0.0)
+    gen_max_transport_retries: int = Field(default=2, ge=0)
+    gen_circuit_failure_threshold: int = Field(default=3, ge=1)
+    gen_circuit_cooldown_seconds: float = Field(default=30.0, gt=0.0)
+    gen_max_consecutive_whitespace: int = Field(default=256, ge=16)
+    gen_retry_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    gen_retry_frequency_penalty: float = Field(default=0.2, ge=0.0, le=2.0)
+
     @property
     def resolved_judge_api_key(self) -> str:
         return self.judge_api_key or self.openai_api_key
@@ -102,10 +121,38 @@ class AppSettings(BaseSettings):
         return self.rerank_base_url or self.openai_base_url
 
     @property
+    def resolved_fallback_llm_models(self) -> tuple[str, ...]:
+        seen: set[str] = {self.llm_model}
+        resolved: list[str] = []
+        for raw_model in self.fallback_llm_models.split(","):
+            model = raw_model.strip()
+            if model and model not in seen:
+                seen.add(model)
+                resolved.append(model)
+        return tuple(resolved)
+
+    @property
     def relevance_thresholds(self) -> RelevanceThresholds:
         return RelevanceThresholds(
             min_dense_similarity=self.min_dense_similarity,
             lexical_rescue_dense_floor=self.lexical_rescue_dense_floor,
             lexical_rescue_min_bm25=self.lexical_rescue_min_bm25,
             min_rerank_score=self.min_rerank_score,
+        )
+
+    @property
+    def generation_policy(self) -> GenerationPolicy:
+        return GenerationPolicy(
+            total_deadline_seconds=self.gen_total_deadline_seconds,
+            ttft_timeout_seconds=self.gen_ttft_timeout_seconds,
+            chunk_timeout_seconds=self.gen_chunk_timeout_seconds,
+            attempt_timeout_seconds=self.gen_attempt_timeout_seconds,
+            hedge_delay_seconds=self.gen_hedge_delay_seconds,
+            visual_inspection_budget_seconds=self.query_vlm_budget_seconds,
+            max_transport_retries=self.gen_max_transport_retries,
+            circuit_failure_threshold=self.gen_circuit_failure_threshold,
+            circuit_cooldown_seconds=self.gen_circuit_cooldown_seconds,
+            max_consecutive_whitespace=self.gen_max_consecutive_whitespace,
+            retry_temperature=self.gen_retry_temperature,
+            retry_frequency_penalty=self.gen_retry_frequency_penalty,
         )

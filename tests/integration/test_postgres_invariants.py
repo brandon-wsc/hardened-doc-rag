@@ -25,6 +25,7 @@ from hardened_doc_rag.types import (
     DocId,
     DomainId,
     EmbedPurpose,
+    GenerationOptions,
     GroundedEvidence,
     ModelCompletionDone,
     ModelStreamChunk,
@@ -73,8 +74,9 @@ class _DeterministicProvider:
         messages: Sequence[ChatMessage],
         *,
         json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
     ) -> AsyncIterator[ModelStreamChunk]:
-        _ = (messages, json_schema)
+        _ = (messages, json_schema, options)
         self.stream_calls += 1
         payload = (
             '{"answer": "Cloud segment operating margin was 31.4% in FY2024.", '

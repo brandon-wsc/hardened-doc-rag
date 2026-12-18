@@ -48,6 +48,7 @@ from hardened_doc_rag.types import (
     DocId,
     DomainId,
     EmbedPurpose,
+    GenerationOptions,
     GroundedEvidence,
     ModelCompletionDone,
     ModelStreamChunk,
@@ -128,8 +129,9 @@ class _EvalProvider:
         messages: Sequence[ChatMessage],
         *,
         json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
     ) -> AsyncIterator[ModelStreamChunk]:
-        _ = (messages, json_schema)
+        _ = (messages, json_schema, options)
         if self._fail_first_once and not self._failed_already:
             self._failed_already = True
             bad = json.dumps(
@@ -421,8 +423,9 @@ class TestEvalHarness:
                 messages: Sequence[ChatMessage],
                 *,
                 json_schema: dict[str, Any],
+                options: GenerationOptions | None = None,
             ) -> AsyncIterator[ModelStreamChunk]:
-                _ = (messages, json_schema)
+                _ = (messages, json_schema, options)
                 raw = json.dumps({"correct": True, "rationale": "Exact numerical match."})
                 yield ModelTextDelta(delta=raw)
                 yield ModelCompletionDone(raw_json=raw, input_tokens=20, output_tokens=10)

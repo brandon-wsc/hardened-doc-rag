@@ -9,6 +9,7 @@ import pytest
 from datasketch import MinHashLSH
 from pydantic import ValidationError
 
+from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import (
     MINHASH_LSH_THRESHOLD,
     MINHASH_NUM_PERM,
@@ -30,10 +31,12 @@ from hardened_doc_rag.corpus import (
 from hardened_doc_rag.types import (
     PROFILES,
     ChunkId,
+    Citation,
     CitedAnswer,
     CleanedPage,
     DocId,
     DomainId,
+    GenerationPolicy,
     GroundedEvidence,
     PdfSource,
     ProfileName,
@@ -539,3 +542,71 @@ class TestVlmVisualEnrichment:
         await cached_empty.describe_page(image_png=img, page_number=6)
         await cached_empty.describe_page(image_png=img, page_number=6)
         assert inner_empty.calls == 2
+
+
+class TestGenerationContractsAndConfig:
+    def test_citation_normalizes_and_truncates_long_quote(self) -> None:
+        long_quote = "  " + ("revenue growth " * 60) + "  "
+        citation = Citation(doc_id="10k_2024", page_number=1, quote=long_quote)
+        assert len(citation.quote) <= 600
+        assert citation.quote.endswith("...")
+        assert not citation.quote.startswith(" ")
+
+        with pytest.raises(ValidationError):
+            Citation(doc_id="10k_2024", page_number=1, quote="   ")
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"total_deadline_seconds": 0.0},
+            {"total_deadline_seconds": -1.0},
+            {"ttft_timeout_seconds": 0.0},
+            {"chunk_timeout_seconds": -0.5},
+            {"attempt_timeout_seconds": 0.0},
+            {"visual_inspection_budget_seconds": -1.0},
+            {"circuit_cooldown_seconds": 0.0},
+            {"hedge_delay_seconds": 0.0},
+            {"hedge_delay_seconds": -2.0},
+            {"retry_temperature": 2.1},
+            {"retry_temperature": -0.1},
+            {"retry_frequency_penalty": -0.1},
+            {"max_transport_retries": -1},
+            {"circuit_failure_threshold": 0},
+        ],
+    )
+    def test_generation_policy_rejects_invalid_bounds(self, kwargs: dict[str, float | int]) -> None:
+        with pytest.raises(ValueError):
+            GenerationPolicy(**kwargs)  # type: ignore[arg-type]
+
+    def test_app_settings_fallback_models_and_generation_policy(self) -> None:
+        settings = AppSettings(
+            _env_file=None,  # type: ignore[call-arg]
+            llm_model="primary/model",
+            fallback_llm_models=" primary/model , fallback/a , , fallback/b , fallback/a ",
+            gen_total_deadline_seconds=60.0,
+            gen_ttft_timeout_seconds=12.0,
+            gen_chunk_timeout_seconds=9.0,
+            gen_attempt_timeout_seconds=30.0,
+            gen_hedge_delay_seconds=4.5,
+            query_vlm_budget_seconds=11.0,
+            gen_max_transport_retries=3,
+            gen_circuit_failure_threshold=4,
+            gen_circuit_cooldown_seconds=45.0,
+            gen_max_consecutive_whitespace=300,
+            gen_retry_temperature=0.35,
+            gen_retry_frequency_penalty=0.4,
+        )
+        assert settings.resolved_fallback_llm_models == ("fallback/a", "fallback/b")
+        policy = settings.generation_policy
+        assert policy.total_deadline_seconds == 60.0
+        assert policy.ttft_timeout_seconds == 12.0
+        assert policy.chunk_timeout_seconds == 9.0
+        assert policy.attempt_timeout_seconds == 30.0
+        assert policy.hedge_delay_seconds == 4.5
+        assert policy.visual_inspection_budget_seconds == 11.0
+        assert policy.max_transport_retries == 3
+        assert policy.circuit_failure_threshold == 4
+        assert policy.circuit_cooldown_seconds == 45.0
+        assert policy.max_consecutive_whitespace == 300
+        assert policy.retry_temperature == 0.35
+        assert policy.retry_frequency_penalty == 0.4
