@@ -790,7 +790,6 @@ class QueryEngine:
         consecutive_whitespace = 0
         attempt_deadline = min(overall_deadline, self._clock() + self._policy.attempt_timeout_seconds)
         ait: AsyncIterator[ModelStreamChunk] | None = None
-        finished_cleanly = False
 
         try:
             ait = provider.stream_structured(messages, json_schema=json_schema, options=options)
@@ -823,7 +822,6 @@ class QueryEngine:
                 elif isinstance(chunk, ModelCompletionDone):
                     completion = chunk
 
-            finished_cleanly = True
             await queue.put(
                 _LegDone(
                     leg_id=leg_id,
@@ -835,7 +833,6 @@ class QueryEngine:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            finished_cleanly = True
             await queue.put(
                 _LegError(
                     leg_id=leg_id,
@@ -847,8 +844,6 @@ class QueryEngine:
         finally:
             if ait is not None:
                 await _close_async_iterator(ait)
-            if not finished_cleanly:
-                self._circuit_registry.release_probe(slot_idx)
 
     def _claim_next_slot(self, candidates: Sequence[int], start_pos: int = 0) -> tuple[int, int] | None:
         for idx in range(start_pos, len(candidates)):
