@@ -33,7 +33,9 @@ from hardened_doc_rag.providers import (
     OpenAIModelProvider,
     OpenRouterReranker,
     _ensure_strict_schema,
+    make_judge_provider,
     make_page_image_store,
+    make_provider,
     make_query_visual_reader,
     make_reranker,
 )
@@ -42,6 +44,7 @@ from hardened_doc_rag.query_engine import (
     IncrementalJsonAnswerExtractor,
     ProviderCircuitRegistry,
     QueryEngine,
+    _build_grounded_messages,
 )
 from hardened_doc_rag.types import (
     PROFILES,
@@ -260,6 +263,12 @@ class TestQueryEngine:
         assert terminal.attempts_used == 2
         assert terminal.answer.citations[0].page_number == 12
 
+    def test_build_grounded_messages_includes_completeness_instruction(self) -> None:
+        messages = _build_grounded_messages(_evidence())
+        assert len(messages) == 2
+        assert messages[0].role == "system"
+        assert "List every distinct finding" in messages[0].content
+
 
 class _FakeAsyncCompletionStream:
     def __init__(self, items: list[Any]) -> None:
@@ -424,6 +433,74 @@ class TestOpenAIModelProvider:
         assert err.retryable is expected_retryable
         assert err.provider_model == "test/primary-model"
 
+    async def test_make_provider_disables_reasoning_while_judge_provider_omits_it(self) -> None:
+        settings = AppSettings(
+            openai_api_key="test-key",
+            llm_model="test/primary",
+            judge_model="test/judge",
+        )
+        primary = make_provider(settings)
+        judge = make_judge_provider(settings)
+
+        primary_completions = _FakeChatCompletions(
+            [_FakeAsyncCompletionStream([_make_openai_chunk("{}", finish_reason="stop")])]
+        )
+        judge_completions = _FakeChatCompletions(
+            [_FakeAsyncCompletionStream([_make_openai_chunk("{}", finish_reason="stop")])]
+        )
+        primary._chat_client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=primary_completions)))
+        judge._chat_client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=judge_completions)))
+
+        async for _ in primary.stream_structured(
+            [ChatMessage(role="user", content="hi")],
+            json_schema=CitedAnswer.model_json_schema(),
+        ):
+            pass
+        async for _ in judge.stream_structured(
+            [ChatMessage(role="user", content="hi")],
+            json_schema=CitedAnswer.model_json_schema(),
+        ):
+            pass
+
+        assert primary_completions.captured_kwargs[0]["extra_body"] == {"reasoning": {"effort": "none"}}
+        assert "extra_body" not in judge_completions.captured_kwargs[0]
+
+    async def test_stream_structured_emits_empty_delta_heartbeat_on_reasoning_chunks(self) -> None:
+        reasoning_chunk = SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning="step 1"), finish_reason=None)],
+            usage=None,
+        )
+        reasoning_content_chunk = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content=None, reasoning_content="step 2"),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        )
+        fake_stream = _FakeAsyncCompletionStream(
+            [
+                reasoning_chunk,
+                reasoning_content_chunk,
+                _make_openai_chunk('{"answer": "ok"}', finish_reason="stop"),
+            ]
+        )
+        provider, _ = _make_test_openai_provider([fake_stream])
+
+        chunks = [
+            chunk
+            async for chunk in provider.stream_structured(
+                [ChatMessage(role="user", content="hi")],
+                json_schema=CitedAnswer.model_json_schema(),
+            )
+        ]
+
+        assert chunks[0] == ModelTextDelta(delta="")
+        assert chunks[1] == ModelTextDelta(delta="")
+        assert chunks[2] == ModelTextDelta(delta='{"answer": "ok"}')
+        assert isinstance(chunks[3], ModelCompletionDone)
+
 
 class _ScriptedStreamProvider:
     """Flexible ModelProvider fake supporting scripted payloads, errors, and delays."""
@@ -438,6 +515,7 @@ class _ScriptedStreamProvider:
         self.model_id = model_id
         self.calls = 0
         self.captured_options: list[GenerationOptions | None] = []
+        self.captured_messages: list[Sequence[ChatMessage]] = []
 
     @property
     def dimensions(self) -> int:
@@ -454,7 +532,8 @@ class _ScriptedStreamProvider:
         json_schema: dict[str, Any],
         options: GenerationOptions | None = None,
     ) -> AsyncIterator[ModelStreamChunk]:
-        _ = (messages, json_schema)
+        _ = json_schema
+        self.captured_messages.append(list(messages))
         self.captured_options.append(options)
         step = self._steps[min(self.calls, len(self._steps) - 1)]
         self.calls += 1
@@ -689,6 +768,221 @@ class TestQueryEngineFaultTolerance:
         assert outcome.hedged is True
         assert outcome.model_used == "secondary/fast"
         assert outcome.answer.answer == "Fast secondary"
+
+    async def test_reasoning_heartbeats_prevent_ttft_timeout(self) -> None:
+        payload = _good_json_payload("Heartbeat kept stream alive.")
+
+        async def _heartbeat_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            for _ in range(4):
+                await asyncio.sleep(0.02)
+                yield ModelTextDelta(delta="")
+            yield ModelTextDelta(delta=payload)
+            yield ModelCompletionDone(raw_json=payload, input_tokens=10, output_tokens=5)
+
+        provider = _ScriptedStreamProvider([_heartbeat_step], model_id="primary/reasoning")
+        policy = GenerationPolicy(
+            ttft_timeout_seconds=0.04,
+            chunk_timeout_seconds=0.1,
+            attempt_timeout_seconds=0.5,
+            total_deadline_seconds=1.0,
+            hedge_delay_seconds=None,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            provider,
+            generation_policy=policy,
+        )
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.attempts_used == 1
+        assert outcome.answer.answer == "Heartbeat kept stream alive."
+
+    async def test_failure_kinds_truncation_runaway_validation_and_retrieval_error(self) -> None:
+        policy = GenerationPolicy(
+            hedge_delay_seconds=None,
+            max_transport_retries=1,
+            retry_backoff_base_seconds=0.0,
+            retry_backoff_max_seconds=0.0,
+        )
+
+        async def _truncated_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            yield ModelTextDelta(delta='{"answer": "partial')
+            yield ModelCompletionDone(
+                raw_json='{"answer": "partial',
+                input_tokens=10,
+                output_tokens=5,
+                finish_reason=FinishReason.LENGTH,
+            )
+
+        truncation_corpus = _StubCorpus(_evidence())
+        truncation_engine = QueryEngine(
+            cast(Corpus, truncation_corpus),
+            _ScriptedStreamProvider([_truncated_step], model_id="primary/trunc"),
+            generation_policy=policy,
+        )
+        trunc_outcome = await truncation_engine.ask(QueryRequest(query="q")).collect()
+        assert isinstance(trunc_outcome, FailedOutcome)
+        assert trunc_outcome.failure_kind == FailureKind.TRUNCATION_EXHAUSTED
+        assert trunc_outcome.attempts_used == 1 + truncation_corpus.profile.max_healing_retries
+
+        runaway_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            _ScriptedStreamProvider(
+                [_error_step(ProviderErrorKind.RUNAWAY_WHITESPACE, retryable=True)],
+                model_id="primary/runaway",
+            ),
+            generation_policy=policy,
+        )
+        runaway_outcome = await runaway_engine.ask(QueryRequest(query="q")).collect()
+        assert isinstance(runaway_outcome, FailedOutcome)
+        assert runaway_outcome.failure_kind == FailureKind.RUNAWAY_GENERATION
+
+        bad_json = json.dumps(
+            {
+                "answer": "Invalid page",
+                "citations": [{"doc_id": "10k_2024", "page_number": 99, "quote": "31.4%"}],
+                "confidence_note": None,
+            }
+        )
+
+        async def _invalid_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            yield ModelTextDelta(delta=bad_json)
+            yield ModelCompletionDone(raw_json=bad_json, input_tokens=10, output_tokens=5)
+
+        validation_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            _ScriptedStreamProvider([_invalid_step], model_id="primary/invalid"),
+            generation_policy=policy,
+        )
+        val_outcome = await validation_engine.ask(QueryRequest(query="q")).collect()
+        assert isinstance(val_outcome, FailedOutcome)
+        assert val_outcome.failure_kind == FailureKind.VALIDATION_EXHAUSTED
+
+        class _ExplodingCorpus:
+            profile = PROFILES[ProfileName.V3_HARDENED]
+
+            async def retrieve(self, *args: Any, **kwargs: Any) -> RetrievalDecision:
+                _ = (args, kwargs)
+                raise RuntimeError("pgvector down")
+
+        retrieval_engine = QueryEngine(
+            cast(Corpus, _ExplodingCorpus()),
+            _ScriptedStreamProvider([_ok_step()], model_id="primary/unused"),
+        )
+        ret_outcome = await retrieval_engine.ask(QueryRequest(query="q")).collect()
+        assert isinstance(ret_outcome, FailedOutcome)
+        assert ret_outcome.failure_kind == FailureKind.RETRIEVAL_ERROR
+        assert ret_outcome.attempts_used == 0
+
+    async def test_half_open_secondary_probe_released_when_primary_wins_hedged_race(self) -> None:
+        now = [0.0]
+        primary = _ScriptedStreamProvider(
+            [_ok_step("Primary won", delay_before_first=0.04)],
+            model_id="primary/model",
+        )
+        secondary = _ScriptedStreamProvider(
+            [_ok_step("Secondary slow", delay_before_first=0.2)],
+            model_id="secondary/model",
+        )
+        policy = GenerationPolicy(
+            circuit_failure_threshold=1,
+            circuit_cooldown_seconds=1.0,
+            hedge_delay_seconds=0.01,
+            ttft_timeout_seconds=1.0,
+            chunk_timeout_seconds=1.0,
+            attempt_timeout_seconds=2.0,
+            total_deadline_seconds=3.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            primary,
+            fallback_providers=[secondary],
+            generation_policy=policy,
+            clock=lambda: now[0],
+        )
+
+        # Trip secondary (slot 1) to OPEN, then advance clock past cooldown so it becomes HALF_OPEN.
+        engine._circuit_registry.record_transport_failure(1)
+        assert engine._circuit_registry.state(1) == CircuitState.OPEN
+        now[0] = 2.0
+        assert engine._circuit_registry.state(1) == CircuitState.HALF_OPEN
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.model_used == "primary/model"
+        assert outcome.hedged is True
+        assert secondary.calls == 1
+        assert engine._circuit_registry.state(1) == CircuitState.HALF_OPEN
+        assert engine._circuit_registry.claim_if_half_open(1) is True
+
+    async def test_no_spurious_retry_reset_when_backoff_exceeds_remaining_deadline(self) -> None:
+        now = [0.0]
+        policy = GenerationPolicy(
+            total_deadline_seconds=0.1,
+            hedge_delay_seconds=None,
+            max_transport_retries=2,
+            retry_backoff_base_seconds=0.5,
+            retry_backoff_max_seconds=2.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            _ScriptedStreamProvider(
+                [_error_step(ProviderErrorKind.RATE_LIMITED, retryable=True)],
+                model_id="primary/model",
+            ),
+            generation_policy=policy,
+            clock=lambda: now[0],
+        )
+
+        events = [event async for event in engine.ask(QueryRequest(query="q"))]
+        assert not any(isinstance(event, RetryResetEvent) for event in events)
+        terminal = events[-1]
+        assert isinstance(terminal, FailedOutcome)
+        assert terminal.failure_kind == FailureKind.DEADLINE_EXCEEDED
+
+    async def test_healing_messages_preserved_across_transport_retry(self) -> None:
+        bad_json = json.dumps(
+            {
+                "answer": "Invalid page",
+                "citations": [{"doc_id": "10k_2024", "page_number": 99, "quote": "31.4%"}],
+                "confidence_note": None,
+            }
+        )
+
+        async def _invalid_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            yield ModelTextDelta(delta=bad_json)
+            yield ModelCompletionDone(raw_json=bad_json, input_tokens=10, output_tokens=5)
+
+        provider = _ScriptedStreamProvider(
+            [
+                _invalid_step,
+                _error_step(ProviderErrorKind.RATE_LIMITED, retryable=True),
+                _ok_step("Cloud margin was 31.4%."),
+            ],
+            model_id="primary/model",
+        )
+        policy = GenerationPolicy(
+            hedge_delay_seconds=None,
+            max_transport_retries=1,
+            retry_backoff_base_seconds=0.0,
+            retry_backoff_max_seconds=0.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            provider,
+            generation_policy=policy,
+        )
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.attempts_used == 3
+        assert len(provider.captured_messages[1]) > len(provider.captured_messages[0])
+        assert provider.captured_messages[2] == provider.captured_messages[1]
 
 
 class TestProviderCircuitRegistry:

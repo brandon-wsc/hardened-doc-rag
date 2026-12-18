@@ -466,7 +466,6 @@ class ProviderErrorKind(StrEnum):
     SERVER_ERROR = "server_error"
     CLIENT_REJECTED = "client_rejected"
     RUNAWAY_WHITESPACE = "runaway_whitespace"
-    STREAM_ABORTED = "stream_aborted"
     UNKNOWN = "unknown"
 
 
@@ -489,13 +488,36 @@ class ProviderError(Exception):
         self.provider_model = provider_model
 
 
+def advance_whitespace_count(
+    delta: str,
+    consecutive: int,
+    *,
+    limit: int,
+    model_id: str,
+) -> int:
+    """Track consecutive whitespace across stream deltas and abort runaway degeneration."""
+    for ch in delta:
+        if ch.isspace():
+            consecutive += 1
+            if consecutive > limit:
+                raise ProviderError(
+                    f"Aborted runaway whitespace degeneration after "
+                    f"{consecutive} consecutive whitespace chars",
+                    kind=ProviderErrorKind.RUNAWAY_WHITESPACE,
+                    retryable=True,
+                    provider_model=model_id,
+                )
+        else:
+            consecutive = 0
+    return consecutive
+
+
 @dataclass(frozen=True, slots=True)
 class GenerationOptions:
     """Per-attempt sampling parameters passed to ModelProvider.stream_structured."""
 
     temperature: float = 0.0
     frequency_penalty: float = 0.0
-    reasoning_effort: Literal["none", "low", "medium", "high"] | None = None
 
 
 @dataclass(frozen=True, slots=True)

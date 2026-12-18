@@ -37,6 +37,7 @@ from hardened_doc_rag.types import (
     ProviderErrorKind,
     RerankResult,
     Vector,
+    advance_whitespace_count,
 )
 
 __all__ = [
@@ -79,43 +80,10 @@ _VLM_SYSTEM_PROMPT = (
 )
 
 
-def _resolve_reasoning_effort(
-    options: GenerationOptions | None,
-    *,
-    disable_reasoning: bool,
-) -> str | None:
-    if options is not None and options.reasoning_effort is not None:
-        return options.reasoning_effort
-    return "none" if disable_reasoning else None
-
-
 def _has_reasoning_heartbeat(delta_obj: object) -> bool:
     return bool(
         getattr(delta_obj, "reasoning", None) or getattr(delta_obj, "reasoning_content", None)
     )
-
-
-def _advance_whitespace_count(
-    delta_text: str,
-    consecutive: int,
-    *,
-    limit: int,
-    model_id: str,
-) -> int:
-    for ch in delta_text:
-        if ch.isspace():
-            consecutive += 1
-            if consecutive > limit:
-                raise ProviderError(
-                    f"Aborted runaway whitespace degeneration after "
-                    f"{consecutive} consecutive whitespace chars",
-                    kind=ProviderErrorKind.RUNAWAY_WHITESPACE,
-                    retryable=True,
-                    provider_model=model_id,
-                )
-        else:
-            consecutive = 0
-    return consecutive
 
 
 def _map_finish_reason(raw: str | None) -> FinishReason:
@@ -327,12 +295,8 @@ class OpenAIModelProvider:
         }
         if options is not None and options.frequency_penalty != 0.0:
             kwargs["frequency_penalty"] = options.frequency_penalty
-        effective_reasoning = _resolve_reasoning_effort(
-            options,
-            disable_reasoning=self._disable_reasoning,
-        )
-        if effective_reasoning is not None:
-            kwargs["extra_body"] = {"reasoning": {"effort": effective_reasoning}}
+        if self._disable_reasoning:
+            kwargs["extra_body"] = {"reasoning": {"effort": "none"}}
         return kwargs
 
     async def stream_structured(
@@ -366,7 +330,7 @@ class OpenAIModelProvider:
                 delta_obj = chunk.choices[0].delta
                 delta_text = delta_obj.content
                 if delta_text:
-                    consecutive_whitespace = _advance_whitespace_count(
+                    consecutive_whitespace = advance_whitespace_count(
                         delta_text,
                         consecutive_whitespace,
                         limit=self._max_consecutive_whitespace,

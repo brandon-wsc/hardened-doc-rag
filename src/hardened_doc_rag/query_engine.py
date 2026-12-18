@@ -47,6 +47,7 @@ from hardened_doc_rag.types import (
     RetrievalCompletedEvent,
     RetrievalTrace,
     RetryResetEvent,
+    advance_whitespace_count,
 )
 
 __all__ = [
@@ -349,7 +350,6 @@ class _LegResult:
     model_used: str
     completion: ModelCompletionDone | None = None
     error: BaseException | None = None
-    emitted_delta: bool = False
     hedged: bool = False
 
 
@@ -394,7 +394,6 @@ class _LoopState:
     semantic_retries_used: int = 0
     last_error: str = ""
     last_raw_output: str = ""
-    last_truncated: bool = False
     prefer_avoid_slot: int | None = None
 
 
@@ -515,7 +514,6 @@ def _decide_next_step(
                     semantic_retries_used=state.semantic_retries_used + 1,
                     last_error=verdict.error_message,
                     last_raw_output=verdict.raw_output,
-                    last_truncated=truncated,
                     prefer_avoid_slot=state.prefer_avoid_slot,
                 ),
                 use_healing_messages=True,
@@ -545,6 +543,11 @@ def _decide_next_step(
                     policy.retry_backoff_base_seconds * (2**state.transport_retries_used),
                 )
             )
+            if remaining_deadline <= backoff:
+                return _StepFail(
+                    failure_kind=FailureKind.DEADLINE_EXCEEDED,
+                    error_message=f"Generation deadline exceeded: {verdict.error_message}",
+                )
             return _StepRetry(
                 next_state=_LoopState(
                     total_attempts=state.total_attempts + 1,
@@ -552,12 +555,11 @@ def _decide_next_step(
                     semantic_retries_used=state.semantic_retries_used,
                     last_error=verdict.error_message,
                     last_raw_output="",
-                    last_truncated=False,
                     prefer_avoid_slot=slot_idx,
                 ),
                 use_healing_messages=False,
                 truncated=False,
-                backoff_seconds=min(backoff, remaining_deadline),
+                backoff_seconds=backoff,
             )
         failure_kind = (
             FailureKind.RUNAWAY_GENERATION
@@ -578,7 +580,6 @@ def _decide_next_step(
                 semantic_retries_used=state.semantic_retries_used,
                 last_error=verdict.error_message,
                 last_raw_output="",
-                last_truncated=False,
                 prefer_avoid_slot=slot_idx,
             ),
             use_healing_messages=False,
@@ -590,28 +591,6 @@ def _decide_next_step(
         failure_kind=FailureKind.PROVIDER_EXHAUSTED,
         error_message=verdict.error_message,
     )
-
-
-def _advance_whitespace_count(
-    delta: str,
-    consecutive: int,
-    *,
-    max_allowed: int,
-    model_name: str,
-) -> int:
-    for ch in delta:
-        if ch.isspace():
-            consecutive += 1
-            if consecutive > max_allowed:
-                raise ProviderError(
-                    "Runaway whitespace detected in model stream",
-                    kind=ProviderErrorKind.RUNAWAY_WHITESPACE,
-                    retryable=True,
-                    provider_model=model_name,
-                )
-        else:
-            consecutive = 0
-    return consecutive
 
 
 async def _close_async_iterator(ait: object) -> None:
@@ -644,6 +623,7 @@ async def _drain_winner_leg(
     attempt: int,
     hedge_used: bool,
     circuit_registry: ProviderCircuitRegistry,
+    resolved_slots: set[int],
 ) -> AsyncIterator[AnswerDeltaEvent | _LegResult]:
     while True:
         event = await queue.get()
@@ -652,21 +632,22 @@ async def _drain_winner_leg(
         if isinstance(event, _LegDelta):
             yield AnswerDeltaEvent(text_delta=event.text_delta, attempt=attempt)
         elif isinstance(event, _LegDone):
+            circuit_registry.record_success(event.slot_idx)
+            resolved_slots.add(event.slot_idx)
             yield _LegResult(
                 slot_idx=event.slot_idx,
                 model_used=event.model_used,
                 completion=event.completion,
-                emitted_delta=True,
                 hedged=hedge_used,
             )
             return
         elif isinstance(event, _LegError):
             circuit_registry.record_transport_failure(event.slot_idx)
+            resolved_slots.add(event.slot_idx)
             yield _LegResult(
                 slot_idx=event.slot_idx,
                 model_used=event.model_used,
                 error=event.error,
-                emitted_delta=True,
                 hedged=hedge_used,
             )
             return
@@ -830,11 +811,11 @@ class QueryEngine:
                 if isinstance(chunk, ModelTextDelta):
                     if chunk.delta:
                         got_non_empty_delta = True
-                        consecutive_whitespace = _advance_whitespace_count(
+                        consecutive_whitespace = advance_whitespace_count(
                             chunk.delta,
                             consecutive_whitespace,
-                            max_allowed=self._policy.max_consecutive_whitespace,
-                            model_name=model_name,
+                            limit=self._policy.max_consecutive_whitespace,
+                            model_id=model_name,
                         )
                     answer_delta = extractor.feed(chunk.delta)
                     if answer_delta:
@@ -876,29 +857,6 @@ class QueryEngine:
                 return slot_idx, idx + 1
         return None
 
-    def _start_leg_task(
-        self,
-        *,
-        leg_id: int,
-        slot_idx: int,
-        messages: Sequence[ChatMessage],
-        json_schema: dict[str, object],
-        options: GenerationOptions,
-        overall_deadline: float,
-        queue: asyncio.Queue[_LegEvent],
-    ) -> asyncio.Task[None]:
-        return asyncio.create_task(
-            self._stream_single_leg(
-                leg_id=leg_id,
-                slot_idx=slot_idx,
-                messages=messages,
-                json_schema=json_schema,
-                options=options,
-                overall_deadline=overall_deadline,
-                queue=queue,
-            )
-        )
-
     def _try_spawn_leg(
         self,
         *,
@@ -911,19 +869,23 @@ class QueryEngine:
         overall_deadline: float,
         queue: asyncio.Queue[_LegEvent],
         tasks: dict[int, asyncio.Task[None]],
+        claimed_slots: set[int],
     ) -> int | None:
         claimed = self._claim_next_slot(candidates, start_pos)
         if claimed is None:
             return None
         slot_idx, next_pos = claimed
-        tasks[leg_id] = self._start_leg_task(
-            leg_id=leg_id,
-            slot_idx=slot_idx,
-            messages=messages,
-            json_schema=json_schema,
-            options=options,
-            overall_deadline=overall_deadline,
-            queue=queue,
+        claimed_slots.add(slot_idx)
+        tasks[leg_id] = asyncio.create_task(
+            self._stream_single_leg(
+                leg_id=leg_id,
+                slot_idx=slot_idx,
+                messages=messages,
+                json_schema=json_schema,
+                options=options,
+                overall_deadline=overall_deadline,
+                queue=queue,
+            )
         )
         return next_pos
 
@@ -939,6 +901,9 @@ class QueryEngine:
     ) -> AsyncIterator[AnswerDeltaEvent | _LegResult]:
         queue: asyncio.Queue[_LegEvent] = asyncio.Queue()
         tasks: dict[int, asyncio.Task[None]] = {}
+        claimed_slots: set[int] = set()
+        resolved_slots: set[int] = set()
+
         next_cand_pos = self._try_spawn_leg(
             leg_id=0,
             candidates=candidates,
@@ -949,6 +914,7 @@ class QueryEngine:
             overall_deadline=overall_deadline,
             queue=queue,
             tasks=tasks,
+            claimed_slots=claimed_slots,
         )
         if next_cand_pos is None:
             fallback_slot = candidates[0]
@@ -968,9 +934,9 @@ class QueryEngine:
         can_hedge = hedge_delay is not None and next_cand_pos < len(candidates)
         hedge_deadline = (self._clock() + hedge_delay) if hedge_delay is not None else float("inf")
         winner_leg_id: int | None = None
+        active_legs = {0}
 
         try:
-            active_legs = {0}
             while winner_leg_id is None:
                 wait_timeout = (
                     max(0.0, hedge_deadline - self._clock())
@@ -980,42 +946,28 @@ class QueryEngine:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=wait_timeout)
                 except TimeoutError:
-                    spawned_pos = self._try_spawn_leg(
-                        leg_id=1,
-                        candidates=candidates,
-                        start_pos=next_cand_pos,
-                        messages=messages,
-                        json_schema=json_schema,
-                        options=options,
-                        overall_deadline=overall_deadline,
-                        queue=queue,
-                        tasks=tasks,
-                    )
-                    if spawned_pos is not None:
-                        next_cand_pos = spawned_pos
-                        active_legs.add(1)
-                        hedge_used = True
-                    else:
-                        can_hedge = False
-                    continue
+                    event = None
 
                 if isinstance(event, _LegDelta):
                     winner_leg_id = event.leg_id
                     await _cancel_other_legs(tasks, winner_leg_id)
                     yield AnswerDeltaEvent(text_delta=event.text_delta, attempt=attempt)
                 elif isinstance(event, _LegDone):
+                    self._circuit_registry.record_success(event.slot_idx)
+                    resolved_slots.add(event.slot_idx)
                     await _cancel_other_legs(tasks, event.leg_id)
                     yield _LegResult(
                         slot_idx=event.slot_idx,
                         model_used=event.model_used,
                         completion=event.completion,
-                        emitted_delta=False,
                         hedged=hedge_used,
                     )
                     return
-                elif isinstance(event, _LegError):
-                    self._circuit_registry.record_transport_failure(event.slot_idx)
-                    active_legs.discard(event.leg_id)
+                else:
+                    if isinstance(event, _LegError):
+                        self._circuit_registry.record_transport_failure(event.slot_idx)
+                        resolved_slots.add(event.slot_idx)
+                        active_legs.discard(event.leg_id)
                     if can_hedge and not hedge_used:
                         spawned_pos = self._try_spawn_leg(
                             leg_id=1,
@@ -1027,18 +979,19 @@ class QueryEngine:
                             overall_deadline=overall_deadline,
                             queue=queue,
                             tasks=tasks,
+                            claimed_slots=claimed_slots,
                         )
                         if spawned_pos is not None:
                             next_cand_pos = spawned_pos
                             active_legs.add(1)
                             hedge_used = True
                             continue
-                    if not active_legs:
+                        can_hedge = False
+                    if isinstance(event, _LegError) and not active_legs:
                         yield _LegResult(
                             slot_idx=event.slot_idx,
                             model_used=event.model_used,
                             error=event.error,
-                            emitted_delta=False,
                             hedged=hedge_used,
                         )
                         return
@@ -1049,10 +1002,13 @@ class QueryEngine:
                 attempt=attempt,
                 hedge_used=hedge_used,
                 circuit_registry=self._circuit_registry,
+                resolved_slots=resolved_slots,
             ):
                 yield item
         finally:
             await _cancel_all_tasks(tasks)
+            for slot_idx in claimed_slots - resolved_slots:
+                self._circuit_registry.release_probe(slot_idx)
 
     async def _execute(self, request: QueryRequest) -> AsyncIterator[QueryEvent]:
         started = perf_counter()
@@ -1192,8 +1148,6 @@ class QueryEngine:
                     max_error_chars=self._policy.max_healing_error_chars,
                     truncated=step.truncated,
                 )
-            else:
-                active_messages = base_messages
 
             yield RetryResetEvent(next_attempt=attempt + 1, validation_error=verdict.error_message)
             if step.backoff_seconds > 0.0:
