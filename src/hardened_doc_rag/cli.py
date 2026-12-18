@@ -29,6 +29,7 @@ from hardened_doc_rag.eval_harness import (
     write_case_diagnostics_jsonl,
 )
 from hardened_doc_rag.providers import (
+    make_fallback_providers,
     make_judge_provider,
     make_page_image_store,
     make_provider,
@@ -223,6 +224,7 @@ async def _run_eval(
     settings: AppSettings,
 ) -> BenchmarkComparison:
     provider = make_provider(settings)
+    fallback_providers = make_fallback_providers(settings, share_from=provider)
     reranker = make_reranker(settings) if enable_rerank else None
     visual_reader = make_query_visual_reader(settings) if enable_query_vlm else None
     page_image_store = (
@@ -251,8 +253,10 @@ async def _run_eval(
             engines[profile] = QueryEngine(
                 corpus,
                 provider,
+                fallback_providers=fallback_providers,
                 visual_reader=visual_reader,
                 page_image_store=page_image_store,
+                generation_policy=settings.generation_policy,
             )
         return await run_ab_benchmark(
             cases,

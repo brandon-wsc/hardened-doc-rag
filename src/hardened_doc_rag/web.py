@@ -33,6 +33,7 @@ from hardened_doc_rag.access import (
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.providers import (
+    make_fallback_providers,
     make_page_image_store,
     make_provider,
     make_query_visual_reader,
@@ -399,8 +400,10 @@ def create_app(
             live_engine = QueryEngine(
                 corpus,
                 provider,
+                fallback_providers=make_fallback_providers(cfg, share_from=provider),
                 visual_reader=make_query_visual_reader(cfg),
                 page_image_store=make_page_image_store(cfg),
+                generation_policy=cfg.generation_policy,
             )
             runtime = WebRuntime(engine=live_engine, gate=resolved_gate)
             app.state.pool = pool

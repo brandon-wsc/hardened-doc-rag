@@ -309,6 +309,16 @@ class Citation(BaseModel):
     page_number: int = Field(ge=1)
     quote: str = Field(min_length=1, max_length=600)
 
+    @field_validator("quote", mode="before")
+    @classmethod
+    def _normalize_and_truncate_quote(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        if len(cleaned) > 600:
+            return cleaned[:597].rstrip() + "..."
+        return cleaned
+
 
 class CitedAnswer(BaseModel):
     """Structured output contract validated by Pydantic v2 after generation.
@@ -399,12 +409,25 @@ class RefusedOutcome:
     refusal_message: str
 
 
+class FailureKind(StrEnum):
+    """Terminal failure classification for generation and retrieval outcomes."""
+
+    RETRIEVAL_ERROR = "retrieval_error"
+    VALIDATION_EXHAUSTED = "validation_exhausted"
+    PROVIDER_EXHAUSTED = "provider_exhausted"
+    DEADLINE_EXCEEDED = "deadline_exceeded"
+    TRUNCATION_EXHAUSTED = "truncation_exhausted"
+    RUNAWAY_GENERATION = "runaway_generation"
+
+
 @dataclass(frozen=True, slots=True)
 class AnsweredOutcome:
     answer: CitedAnswer
     trace: RetrievalTrace
     attempts_used: int
     total_latency_ms: float
+    model_used: str = ""
+    hedged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,6 +435,7 @@ class FailedOutcome:
     error_message: str
     trace: RetrievalTrace
     attempts_used: int
+    failure_kind: FailureKind = FailureKind.VALIDATION_EXHAUSTED
 
 
 QueryOutcome = AnsweredOutcome | RefusedOutcome | FailedOutcome
@@ -421,6 +445,134 @@ QueryEvent = RetrievalCompletedEvent | AnswerDeltaEvent | RetryResetEvent | Quer
 # --- Narrow external port for LLM & Embedding providers (zero SDK type leakage) ---
 
 EmbedPurpose = Literal["document", "query"]
+
+
+class FinishReason(StrEnum):
+    """Normalized provider completion finish reason."""
+
+    STOP = "stop"
+    LENGTH = "length"
+    CONTENT_FILTER = "content_filter"
+    TOOL_CALLS = "tool_calls"
+    UNKNOWN = "unknown"
+
+
+class ProviderErrorKind(StrEnum):
+    """Classified provider transport or stream failure mode."""
+
+    RATE_LIMITED = "rate_limited"
+    TIMEOUT = "timeout"
+    CONNECTION = "connection"
+    SERVER_ERROR = "server_error"
+    CLIENT_REJECTED = "client_rejected"
+    RUNAWAY_WHITESPACE = "runaway_whitespace"
+    UNKNOWN = "unknown"
+
+
+class ProviderError(Exception):
+    """Typed error raised across the ModelProvider boundary."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: ProviderErrorKind,
+        retryable: bool,
+        status_code: int | None = None,
+        provider_model: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.retryable = retryable
+        self.status_code = status_code
+        self.provider_model = provider_model
+
+
+def advance_whitespace_count(
+    delta: str,
+    consecutive: int,
+    *,
+    limit: int,
+    model_id: str,
+) -> int:
+    """Track consecutive whitespace across stream deltas and abort runaway degeneration."""
+    for ch in delta:
+        if ch.isspace():
+            consecutive += 1
+            if consecutive > limit:
+                raise ProviderError(
+                    f"Aborted runaway whitespace degeneration after "
+                    f"{consecutive} consecutive whitespace chars",
+                    kind=ProviderErrorKind.RUNAWAY_WHITESPACE,
+                    retryable=True,
+                    provider_model=model_id,
+                )
+        else:
+            consecutive = 0
+    return consecutive
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationOptions:
+    """Per-attempt sampling parameters passed to ModelProvider.stream_structured."""
+
+    temperature: float = 0.0
+    frequency_penalty: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationPolicy:
+    """Fault-tolerance, timeout, hedging, and retry policy for generation."""
+
+    total_deadline_seconds: float = 60.0
+    ttft_timeout_seconds: float = 10.0
+    chunk_timeout_seconds: float = 8.0
+    attempt_timeout_seconds: float = 25.0
+    hedge_delay_seconds: float | None = 3.5
+    visual_inspection_budget_seconds: float = 20.0
+    max_transport_retries: int = 2
+    retry_backoff_base_seconds: float = 0.25
+    retry_backoff_max_seconds: float = 2.0
+    circuit_failure_threshold: int = 3
+    circuit_cooldown_seconds: float = 30.0
+    max_consecutive_whitespace: int = 256
+    max_healing_raw_chars: int = 1600
+    max_healing_error_chars: int = 600
+    retry_temperature: float = 0.2
+    retry_frequency_penalty: float = 0.2
+
+    def __post_init__(self) -> None:
+        positive_timeouts = (
+            ("total_deadline_seconds", self.total_deadline_seconds),
+            ("ttft_timeout_seconds", self.ttft_timeout_seconds),
+            ("chunk_timeout_seconds", self.chunk_timeout_seconds),
+            ("attempt_timeout_seconds", self.attempt_timeout_seconds),
+            ("visual_inspection_budget_seconds", self.visual_inspection_budget_seconds),
+            ("circuit_cooldown_seconds", self.circuit_cooldown_seconds),
+        )
+        for name, value in positive_timeouts:
+            if value <= 0.0:
+                raise ValueError(f"{name} must be > 0")
+        if self.hedge_delay_seconds is not None and self.hedge_delay_seconds <= 0.0:
+            raise ValueError("hedge_delay_seconds must be > 0 when set")
+
+        non_negative = (
+            ("max_transport_retries", self.max_transport_retries),
+            ("retry_backoff_base_seconds", self.retry_backoff_base_seconds),
+            ("retry_backoff_max_seconds", self.retry_backoff_max_seconds),
+            ("max_consecutive_whitespace", self.max_consecutive_whitespace),
+            ("max_healing_raw_chars", self.max_healing_raw_chars),
+            ("max_healing_error_chars", self.max_healing_error_chars),
+            ("retry_frequency_penalty", self.retry_frequency_penalty),
+        )
+        for name, value in non_negative:
+            if value < 0:
+                raise ValueError(f"{name} must be >= 0")
+
+        if not 0.0 <= self.retry_temperature <= 2.0:
+            raise ValueError("retry_temperature must be between 0.0 and 2.0")
+        if self.circuit_failure_threshold < 1:
+            raise ValueError("circuit_failure_threshold must be >= 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,6 +591,7 @@ class ModelCompletionDone:
     raw_json: str
     input_tokens: int = 0
     output_tokens: int = 0
+    finish_reason: FinishReason = FinishReason.STOP
 
 
 ModelStreamChunk = ModelTextDelta | ModelCompletionDone
@@ -462,6 +615,7 @@ class ModelProvider(Protocol):
         messages: Sequence[ChatMessage],
         *,
         json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
     ) -> AsyncIterator[ModelStreamChunk]:
         """Stream JSON constrained by json_schema, ending with ModelCompletionDone."""
         ...

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import pathlib
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
 
 import fitz
 import httpx
 import pytest
+from openai import APIStatusError, APITimeoutError, RateLimitError
 
 from hardened_doc_rag.access import (
     AccessGate,
@@ -27,13 +30,22 @@ from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus, select_adjacent_page_targets
 from hardened_doc_rag.providers import (
     DirectoryPdfPageImageStore,
+    OpenAIModelProvider,
     OpenRouterReranker,
     _ensure_strict_schema,
+    make_judge_provider,
     make_page_image_store,
+    make_provider,
     make_query_visual_reader,
     make_reranker,
 )
-from hardened_doc_rag.query_engine import IncrementalJsonAnswerExtractor, QueryEngine
+from hardened_doc_rag.query_engine import (
+    CircuitState,
+    IncrementalJsonAnswerExtractor,
+    ProviderCircuitRegistry,
+    QueryEngine,
+    _build_grounded_messages,
+)
 from hardened_doc_rag.types import (
     PROFILES,
     VECTOR_DIMENSIONS,
@@ -47,12 +59,19 @@ from hardened_doc_rag.types import (
     DocId,
     DomainId,
     EmbedPurpose,
+    FailedOutcome,
+    FailureKind,
+    FinishReason,
+    GenerationOptions,
+    GenerationPolicy,
     GroundedEvidence,
     ModelCompletionDone,
     ModelStreamChunk,
     ModelTextDelta,
     PageImageStore,
     ProfileName,
+    ProviderError,
+    ProviderErrorKind,
     QueryRequest,
     QueryVisualReader,
     RefusalReason,
@@ -89,8 +108,9 @@ class _FakeProvider:
         messages: Sequence[ChatMessage],
         *,
         json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
     ) -> AsyncIterator[ModelStreamChunk]:
-        _ = json_schema
+        _ = (json_schema, options)
         self.captured_messages.append(list(messages))
         raw = self._payloads[self.stream_calls]
         self.stream_calls += 1
@@ -149,6 +169,19 @@ class TestIncrementalJsonAnswerExtractor:
         raw = r'{"answer": "Bad \uZZZZ escape", "citations": []}'
         extractor = IncrementalJsonAnswerExtractor()
         assert extractor.feed(raw) == r"Bad \uZZZZ escape"
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '{"answer": null, "citations": []}',
+            '{"answer": 42, "citations": []}',
+        ],
+    )
+    def test_aborts_cleanly_when_answer_is_non_string(self, raw: str) -> None:
+        extractor = IncrementalJsonAnswerExtractor()
+        pieces = [extractor.feed(raw[i : i + 6]) for i in range(0, len(raw), 6)]
+        assert "".join(pieces) == ""
+        assert extractor.feed(' "trailing"') == ""
 
 
 class TestStrictJsonSchema:
@@ -229,6 +262,790 @@ class TestQueryEngine:
         assert isinstance(terminal, AnsweredOutcome)
         assert terminal.attempts_used == 2
         assert terminal.answer.citations[0].page_number == 12
+
+    def test_build_grounded_messages_includes_completeness_instruction(self) -> None:
+        messages = _build_grounded_messages(_evidence())
+        assert len(messages) == 2
+        assert messages[0].role == "system"
+        assert "List every distinct finding" in messages[0].content
+
+
+class _FakeAsyncCompletionStream:
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+        self.closed = False
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncIterator[Any]:
+        for item in self._items:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeChatCompletions:
+    def __init__(self, streams: list[Any]) -> None:
+        self._streams = list(streams)
+        self.captured_kwargs: list[dict[str, Any]] = []
+
+    async def create(self, **kwargs: Any) -> Any:
+        self.captured_kwargs.append(kwargs)
+        next_item = self._streams.pop(0)
+        if isinstance(next_item, BaseException):
+            raise next_item
+        return next_item
+
+
+def _make_openai_chunk(
+    content: str | None = None,
+    *,
+    finish_reason: str | None = None,
+    usage: tuple[int, int] | None = None,
+) -> Any:
+    return SimpleNamespace(
+        choices=[SimpleNamespace(delta=SimpleNamespace(content=content), finish_reason=finish_reason)],
+        usage=(
+            SimpleNamespace(prompt_tokens=usage[0], completion_tokens=usage[1])
+            if usage is not None
+            else None
+        ),
+    )
+
+
+def _make_test_openai_provider(
+    streams: list[Any],
+    *,
+    max_consecutive_whitespace: int = 256,
+) -> tuple[OpenAIModelProvider, _FakeChatCompletions]:
+    provider = OpenAIModelProvider(
+        api_key="test-key",
+        base_url="https://example.invalid/v1",
+        llm_model="test/primary-model",
+        embedding_model="test/embed-model",
+        dimensions=VECTOR_DIMENSIONS,
+        max_consecutive_whitespace=max_consecutive_whitespace,
+    )
+    fake_completions = _FakeChatCompletions(streams)
+    provider._chat_client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=fake_completions)))
+    return provider, fake_completions
+
+
+class TestOpenAIModelProvider:
+    async def test_runaway_whitespace_circuit_breaker_aborts_early(self) -> None:
+        fake_stream = _FakeAsyncCompletionStream(
+            [
+                _make_openai_chunk('{"answer": "ok'),
+                _make_openai_chunk(" " * 10),
+                _make_openai_chunk("\n" * 10),
+                _make_openai_chunk("should not be read"),
+            ]
+        )
+        provider, _ = _make_test_openai_provider([fake_stream], max_consecutive_whitespace=16)
+
+        with pytest.raises(ProviderError) as exc_info:
+            async for _ in provider.stream_structured(
+                [ChatMessage(role="user", content="hi")],
+                json_schema=CitedAnswer.model_json_schema(),
+            ):
+                pass
+
+        assert exc_info.value.kind == ProviderErrorKind.RUNAWAY_WHITESPACE
+        assert exc_info.value.retryable is True
+        assert fake_stream.closed is True
+
+    async def test_maps_finish_reason_length_and_forwards_generation_options(self) -> None:
+        fake_stream = _FakeAsyncCompletionStream(
+            [
+                _make_openai_chunk('{"answer": "partial"', finish_reason="length", usage=(12, 34)),
+            ]
+        )
+        provider, fake_completions = _make_test_openai_provider([fake_stream])
+
+        chunks = [
+            chunk
+            async for chunk in provider.stream_structured(
+                [ChatMessage(role="user", content="hi")],
+                json_schema=CitedAnswer.model_json_schema(),
+                options=GenerationOptions(temperature=0.2, frequency_penalty=0.2),
+            )
+        ]
+
+        done = chunks[-1]
+        assert isinstance(done, ModelCompletionDone)
+        assert done.finish_reason == FinishReason.LENGTH
+        assert done.input_tokens == 12
+        assert done.output_tokens == 34
+        sent = fake_completions.captured_kwargs[0]
+        assert sent["temperature"] == 0.2
+        assert sent["frequency_penalty"] == 0.2
+
+    @pytest.mark.parametrize(
+        ("exc_factory", "expected_kind", "expected_retryable"),
+        [
+            (
+                lambda req: RateLimitError(
+                    "rate limit",
+                    response=cast(Any, httpx.Response(429, request=req)),
+                    body=None,
+                ),
+                ProviderErrorKind.RATE_LIMITED,
+                True,
+            ),
+            (
+                lambda req: APITimeoutError(request=req),
+                ProviderErrorKind.TIMEOUT,
+                True,
+            ),
+            (
+                lambda req: APIStatusError(
+                    "bad request",
+                    response=cast(Any, httpx.Response(400, request=req)),
+                    body=None,
+                ),
+                ProviderErrorKind.CLIENT_REJECTED,
+                False,
+            ),
+        ],
+    )
+    async def test_translates_openai_errors_without_leaking_sdk_types(
+        self,
+        exc_factory: Callable[[httpx.Request], Exception],
+        expected_kind: ProviderErrorKind,
+        expected_retryable: bool,
+    ) -> None:
+        req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        provider, _ = _make_test_openai_provider([exc_factory(req)])
+
+        with pytest.raises(ProviderError) as exc_info:
+            async for _ in provider.stream_structured(
+                [ChatMessage(role="user", content="hi")],
+                json_schema=CitedAnswer.model_json_schema(),
+            ):
+                pass
+
+        err = exc_info.value
+        assert err.kind == expected_kind
+        assert err.retryable is expected_retryable
+        assert err.provider_model == "test/primary-model"
+
+    async def test_make_provider_disables_reasoning_while_judge_provider_omits_it(self) -> None:
+        settings = AppSettings(
+            openai_api_key="test-key",
+            llm_model="test/primary",
+            judge_model="test/judge",
+        )
+        primary = make_provider(settings)
+        judge = make_judge_provider(settings)
+
+        primary_completions = _FakeChatCompletions(
+            [_FakeAsyncCompletionStream([_make_openai_chunk("{}", finish_reason="stop")])]
+        )
+        judge_completions = _FakeChatCompletions(
+            [_FakeAsyncCompletionStream([_make_openai_chunk("{}", finish_reason="stop")])]
+        )
+        primary._chat_client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=primary_completions)))
+        judge._chat_client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=judge_completions)))
+
+        async for _ in primary.stream_structured(
+            [ChatMessage(role="user", content="hi")],
+            json_schema=CitedAnswer.model_json_schema(),
+        ):
+            pass
+        async for _ in judge.stream_structured(
+            [ChatMessage(role="user", content="hi")],
+            json_schema=CitedAnswer.model_json_schema(),
+        ):
+            pass
+
+        assert primary_completions.captured_kwargs[0]["extra_body"] == {"reasoning": {"effort": "none"}}
+        assert "extra_body" not in judge_completions.captured_kwargs[0]
+
+    async def test_stream_structured_emits_empty_delta_heartbeat_on_reasoning_chunks(self) -> None:
+        reasoning_chunk = SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning="step 1"), finish_reason=None)],
+            usage=None,
+        )
+        reasoning_content_chunk = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content=None, reasoning_content="step 2"),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        )
+        fake_stream = _FakeAsyncCompletionStream(
+            [
+                reasoning_chunk,
+                reasoning_content_chunk,
+                _make_openai_chunk('{"answer": "ok"}', finish_reason="stop"),
+            ]
+        )
+        provider, _ = _make_test_openai_provider([fake_stream])
+
+        chunks = [
+            chunk
+            async for chunk in provider.stream_structured(
+                [ChatMessage(role="user", content="hi")],
+                json_schema=CitedAnswer.model_json_schema(),
+            )
+        ]
+
+        assert chunks[0] == ModelTextDelta(delta="")
+        assert chunks[1] == ModelTextDelta(delta="")
+        assert chunks[2] == ModelTextDelta(delta='{"answer": "ok"}')
+        assert isinstance(chunks[3], ModelCompletionDone)
+
+
+class _ScriptedStreamProvider:
+    """Flexible ModelProvider fake supporting scripted payloads, errors, and delays."""
+
+    def __init__(
+        self,
+        steps: Sequence[Callable[[GenerationOptions | None], AsyncIterator[ModelStreamChunk]]],
+        *,
+        model_id: str = "fake/model",
+    ) -> None:
+        self._steps = list(steps)
+        self.model_id = model_id
+        self.calls = 0
+        self.captured_options: list[GenerationOptions | None] = []
+        self.captured_messages: list[Sequence[ChatMessage]] = []
+
+    @property
+    def dimensions(self) -> int:
+        return VECTOR_DIMENSIONS
+
+    async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+        _ = purpose
+        return [(0.0,) * VECTOR_DIMENSIONS for _ in texts]
+
+    async def stream_structured(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
+    ) -> AsyncIterator[ModelStreamChunk]:
+        _ = json_schema
+        self.captured_messages.append(list(messages))
+        self.captured_options.append(options)
+        step = self._steps[min(self.calls, len(self._steps) - 1)]
+        self.calls += 1
+        async for chunk in step(options):
+            yield chunk
+
+
+def _good_json_payload(answer: str = "Cloud margin was 31.4%.") -> str:
+    return json.dumps(
+        {
+            "answer": answer,
+            "citations": [{"doc_id": "10k_2024", "page_number": 12, "quote": "Cloud | 31.4%"}],
+            "confidence_note": None,
+        }
+    )
+
+
+def _ok_step(
+    answer: str = "Cloud margin was 31.4%.",
+    *,
+    delay_before_first: float = 0.0,
+) -> Callable[[GenerationOptions | None], AsyncIterator[ModelStreamChunk]]:
+    payload = _good_json_payload(answer)
+
+    async def _run(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+        _ = options
+        if delay_before_first > 0.0:
+            await asyncio.sleep(delay_before_first)
+        yield ModelTextDelta(delta=payload)
+        yield ModelCompletionDone(raw_json=payload, input_tokens=50, output_tokens=20)
+
+    return _run
+
+
+def _error_step(
+    kind: ProviderErrorKind,
+    *,
+    retryable: bool = True,
+) -> Callable[[GenerationOptions | None], AsyncIterator[ModelStreamChunk]]:
+    async def _run(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+        _ = options
+        if False:
+            yield ModelTextDelta(delta="")
+        raise ProviderError(f"simulated {kind}", kind=kind, retryable=retryable)
+
+    return _run
+
+
+def _stall_chunk_step(
+    stall_seconds: float,
+) -> Callable[[GenerationOptions | None], AsyncIterator[ModelStreamChunk]]:
+    async def _run(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+        _ = options
+        yield ModelTextDelta(delta='{"answer": "Cloud')
+        await asyncio.sleep(stall_seconds)
+        yield ModelCompletionDone(raw_json=_good_json_payload(), input_tokens=10, output_tokens=5)
+
+    return _run
+
+
+class TestQueryEngineFaultTolerance:
+    async def test_runaway_whitespace_retries_with_perturbed_options_and_succeeds(self) -> None:
+        provider = _ScriptedStreamProvider(
+            [
+                _error_step(ProviderErrorKind.RUNAWAY_WHITESPACE, retryable=True),
+                _ok_step("Cloud margin was 31.4%."),
+            ],
+            model_id="primary/model",
+        )
+        policy = GenerationPolicy(
+            hedge_delay_seconds=None,
+            retry_backoff_base_seconds=0.0,
+            retry_backoff_max_seconds=0.0,
+            retry_temperature=0.2,
+            retry_frequency_penalty=0.2,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            provider,
+            generation_policy=policy,
+        )
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.attempts_used == 2
+        assert provider.captured_options[0] == GenerationOptions(temperature=0.0, frequency_penalty=0.0)
+        assert provider.captured_options[1] == GenerationOptions(temperature=0.2, frequency_penalty=0.2)
+
+    async def test_transient_provider_errors_do_not_burn_healing_retries_and_fallback_works(self) -> None:
+        bad_citation_json = json.dumps(
+            {
+                "answer": "Cloud margin was 31.4%.",
+                "citations": [{"doc_id": "10k_2024", "page_number": 99, "quote": "31.4%"}],
+                "confidence_note": None,
+            }
+        )
+
+        async def _bad_citation_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            yield ModelTextDelta(delta=bad_citation_json)
+            yield ModelCompletionDone(raw_json=bad_citation_json, input_tokens=20, output_tokens=10)
+
+        primary = _ScriptedStreamProvider(
+            [
+                _error_step(ProviderErrorKind.RATE_LIMITED, retryable=True),
+                _error_step(ProviderErrorKind.RATE_LIMITED, retryable=True),
+                _error_step(ProviderErrorKind.RATE_LIMITED, retryable=True),
+            ],
+            model_id="primary/model",
+        )
+        fallback = _ScriptedStreamProvider(
+            [
+                _bad_citation_step,
+                _ok_step("Cloud margin was 31.4%."),
+            ],
+            model_id="fallback/model",
+        )
+        policy = GenerationPolicy(
+            hedge_delay_seconds=None,
+            max_transport_retries=1,
+            retry_backoff_base_seconds=0.0,
+            retry_backoff_max_seconds=0.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            primary,
+            fallback_providers=[fallback],
+            generation_policy=policy,
+        )
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.model_used == "fallback/model"
+        assert fallback.calls == 2
+
+        exhausted_primary = _ScriptedStreamProvider(
+            [_error_step(ProviderErrorKind.SERVER_ERROR, retryable=True)],
+            model_id="primary/model",
+        )
+        exhausted_fallback = _ScriptedStreamProvider(
+            [_error_step(ProviderErrorKind.SERVER_ERROR, retryable=True)],
+            model_id="fallback/model",
+        )
+        exhausted_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            exhausted_primary,
+            fallback_providers=[exhausted_fallback],
+            generation_policy=policy,
+        )
+        failed = await exhausted_engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(failed, FailedOutcome)
+        assert failed.failure_kind == FailureKind.PROVIDER_EXHAUSTED
+
+    async def test_ttft_and_chunk_timeout_triggers_fallback_or_deadline_exceeded(self) -> None:
+        stalled_primary = _ScriptedStreamProvider(
+            [_ok_step(delay_before_first=0.2)],
+            model_id="primary/model",
+        )
+        fast_fallback = _ScriptedStreamProvider(
+            [_ok_step("Recovered from TTFT timeout.")],
+            model_id="fallback/model",
+        )
+        policy = GenerationPolicy(
+            ttft_timeout_seconds=0.03,
+            chunk_timeout_seconds=0.03,
+            attempt_timeout_seconds=0.5,
+            total_deadline_seconds=1.0,
+            hedge_delay_seconds=None,
+            max_transport_retries=1,
+            retry_backoff_base_seconds=0.0,
+            retry_backoff_max_seconds=0.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            stalled_primary,
+            fallback_providers=[fast_fallback],
+            generation_policy=policy,
+        )
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.model_used == "fallback/model"
+
+        chunk_stall_primary = _ScriptedStreamProvider(
+            [_stall_chunk_step(stall_seconds=0.2)],
+            model_id="primary/model",
+        )
+        deadline_policy = GenerationPolicy(
+            ttft_timeout_seconds=0.05,
+            chunk_timeout_seconds=0.03,
+            attempt_timeout_seconds=0.2,
+            total_deadline_seconds=0.06,
+            hedge_delay_seconds=None,
+            max_transport_retries=1,
+            retry_backoff_base_seconds=0.0,
+            retry_backoff_max_seconds=0.0,
+        )
+        deadline_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            chunk_stall_primary,
+            generation_policy=deadline_policy,
+        )
+        failed = await deadline_engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(failed, FailedOutcome)
+        assert failed.failure_kind == FailureKind.DEADLINE_EXCEEDED
+
+    async def test_hedged_race_wins_on_secondary_when_primary_stalls(self) -> None:
+        slow_primary = _ScriptedStreamProvider(
+            [_ok_step("Slow primary", delay_before_first=0.25)],
+            model_id="primary/slow",
+        )
+        fast_secondary = _ScriptedStreamProvider(
+            [_ok_step("Fast secondary", delay_before_first=0.005)],
+            model_id="secondary/fast",
+        )
+        policy = GenerationPolicy(
+            hedge_delay_seconds=0.02,
+            ttft_timeout_seconds=1.0,
+            chunk_timeout_seconds=1.0,
+            attempt_timeout_seconds=2.0,
+            total_deadline_seconds=3.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            slow_primary,
+            fallback_providers=[fast_secondary],
+            generation_policy=policy,
+        )
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.hedged is True
+        assert outcome.model_used == "secondary/fast"
+        assert outcome.answer.answer == "Fast secondary"
+
+    async def test_reasoning_heartbeats_prevent_ttft_timeout(self) -> None:
+        payload = _good_json_payload("Heartbeat kept stream alive.")
+
+        async def _heartbeat_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            for _ in range(4):
+                await asyncio.sleep(0.02)
+                yield ModelTextDelta(delta="")
+            yield ModelTextDelta(delta=payload)
+            yield ModelCompletionDone(raw_json=payload, input_tokens=10, output_tokens=5)
+
+        provider = _ScriptedStreamProvider([_heartbeat_step], model_id="primary/reasoning")
+        policy = GenerationPolicy(
+            ttft_timeout_seconds=0.04,
+            chunk_timeout_seconds=0.1,
+            attempt_timeout_seconds=0.5,
+            total_deadline_seconds=1.0,
+            hedge_delay_seconds=None,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            provider,
+            generation_policy=policy,
+        )
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.attempts_used == 1
+        assert outcome.answer.answer == "Heartbeat kept stream alive."
+
+    async def test_failure_kinds_truncation_runaway_validation_and_retrieval_error(self) -> None:
+        policy = GenerationPolicy(
+            hedge_delay_seconds=None,
+            max_transport_retries=1,
+            retry_backoff_base_seconds=0.0,
+            retry_backoff_max_seconds=0.0,
+        )
+
+        async def _truncated_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            yield ModelTextDelta(delta='{"answer": "partial')
+            yield ModelCompletionDone(
+                raw_json='{"answer": "partial',
+                input_tokens=10,
+                output_tokens=5,
+                finish_reason=FinishReason.LENGTH,
+            )
+
+        truncation_corpus = _StubCorpus(_evidence())
+        truncation_engine = QueryEngine(
+            cast(Corpus, truncation_corpus),
+            _ScriptedStreamProvider([_truncated_step], model_id="primary/trunc"),
+            generation_policy=policy,
+        )
+        trunc_outcome = await truncation_engine.ask(QueryRequest(query="q")).collect()
+        assert isinstance(trunc_outcome, FailedOutcome)
+        assert trunc_outcome.failure_kind == FailureKind.TRUNCATION_EXHAUSTED
+        assert trunc_outcome.attempts_used == 1 + truncation_corpus.profile.max_healing_retries
+
+        runaway_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            _ScriptedStreamProvider(
+                [_error_step(ProviderErrorKind.RUNAWAY_WHITESPACE, retryable=True)],
+                model_id="primary/runaway",
+            ),
+            generation_policy=policy,
+        )
+        runaway_outcome = await runaway_engine.ask(QueryRequest(query="q")).collect()
+        assert isinstance(runaway_outcome, FailedOutcome)
+        assert runaway_outcome.failure_kind == FailureKind.RUNAWAY_GENERATION
+
+        bad_json = json.dumps(
+            {
+                "answer": "Invalid page",
+                "citations": [{"doc_id": "10k_2024", "page_number": 99, "quote": "31.4%"}],
+                "confidence_note": None,
+            }
+        )
+
+        async def _invalid_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            yield ModelTextDelta(delta=bad_json)
+            yield ModelCompletionDone(raw_json=bad_json, input_tokens=10, output_tokens=5)
+
+        validation_engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            _ScriptedStreamProvider([_invalid_step], model_id="primary/invalid"),
+            generation_policy=policy,
+        )
+        val_outcome = await validation_engine.ask(QueryRequest(query="q")).collect()
+        assert isinstance(val_outcome, FailedOutcome)
+        assert val_outcome.failure_kind == FailureKind.VALIDATION_EXHAUSTED
+
+        class _ExplodingCorpus:
+            profile = PROFILES[ProfileName.V3_HARDENED]
+
+            async def retrieve(self, *args: Any, **kwargs: Any) -> RetrievalDecision:
+                _ = (args, kwargs)
+                raise RuntimeError("pgvector down")
+
+        retrieval_engine = QueryEngine(
+            cast(Corpus, _ExplodingCorpus()),
+            _ScriptedStreamProvider([_ok_step()], model_id="primary/unused"),
+        )
+        ret_outcome = await retrieval_engine.ask(QueryRequest(query="q")).collect()
+        assert isinstance(ret_outcome, FailedOutcome)
+        assert ret_outcome.failure_kind == FailureKind.RETRIEVAL_ERROR
+        assert ret_outcome.attempts_used == 0
+
+    async def test_half_open_secondary_probe_released_when_primary_wins_hedged_race(self) -> None:
+        now = [0.0]
+        primary = _ScriptedStreamProvider(
+            [_ok_step("Primary won", delay_before_first=0.04)],
+            model_id="primary/model",
+        )
+        secondary = _ScriptedStreamProvider(
+            [_ok_step("Secondary slow", delay_before_first=0.2)],
+            model_id="secondary/model",
+        )
+        policy = GenerationPolicy(
+            circuit_failure_threshold=1,
+            circuit_cooldown_seconds=1.0,
+            hedge_delay_seconds=0.01,
+            ttft_timeout_seconds=1.0,
+            chunk_timeout_seconds=1.0,
+            attempt_timeout_seconds=2.0,
+            total_deadline_seconds=3.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            primary,
+            fallback_providers=[secondary],
+            generation_policy=policy,
+            clock=lambda: now[0],
+        )
+
+        # Trip secondary (slot 1) to OPEN, then advance clock past cooldown so it becomes HALF_OPEN.
+        engine._circuit_registry.record_transport_failure(1)
+        assert engine._circuit_registry.state(1) == CircuitState.OPEN
+        now[0] = 2.0
+        assert engine._circuit_registry.state(1) == CircuitState.HALF_OPEN
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.model_used == "primary/model"
+        assert outcome.hedged is True
+        assert secondary.calls == 1
+        assert engine._circuit_registry.state(1) == CircuitState.HALF_OPEN
+        assert engine._circuit_registry.claim_if_half_open(1) is True
+
+    async def test_no_spurious_retry_reset_when_backoff_exceeds_remaining_deadline(self) -> None:
+        now = [0.0]
+        policy = GenerationPolicy(
+            total_deadline_seconds=0.1,
+            hedge_delay_seconds=None,
+            max_transport_retries=2,
+            retry_backoff_base_seconds=0.5,
+            retry_backoff_max_seconds=2.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            _ScriptedStreamProvider(
+                [_error_step(ProviderErrorKind.RATE_LIMITED, retryable=True)],
+                model_id="primary/model",
+            ),
+            generation_policy=policy,
+            clock=lambda: now[0],
+        )
+
+        events = [event async for event in engine.ask(QueryRequest(query="q"))]
+        assert not any(isinstance(event, RetryResetEvent) for event in events)
+        terminal = events[-1]
+        assert isinstance(terminal, FailedOutcome)
+        assert terminal.failure_kind == FailureKind.DEADLINE_EXCEEDED
+
+    async def test_healing_messages_preserved_across_transport_retry(self) -> None:
+        bad_json = json.dumps(
+            {
+                "answer": "Invalid page",
+                "citations": [{"doc_id": "10k_2024", "page_number": 99, "quote": "31.4%"}],
+                "confidence_note": None,
+            }
+        )
+
+        async def _invalid_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            yield ModelTextDelta(delta=bad_json)
+            yield ModelCompletionDone(raw_json=bad_json, input_tokens=10, output_tokens=5)
+
+        provider = _ScriptedStreamProvider(
+            [
+                _invalid_step,
+                _error_step(ProviderErrorKind.RATE_LIMITED, retryable=True),
+                _ok_step("Cloud margin was 31.4%."),
+            ],
+            model_id="primary/model",
+        )
+        policy = GenerationPolicy(
+            hedge_delay_seconds=None,
+            max_transport_retries=1,
+            retry_backoff_base_seconds=0.0,
+            retry_backoff_max_seconds=0.0,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            provider,
+            generation_policy=policy,
+        )
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.attempts_used == 3
+        assert len(provider.captured_messages[1]) > len(provider.captured_messages[0])
+        assert provider.captured_messages[2] == provider.captured_messages[1]
+
+
+class TestProviderCircuitRegistry:
+    async def test_circuit_trips_open_skips_primary_probes_half_open_and_ignores_validation_errors(self) -> None:
+        now = 100.0
+
+        def _clock() -> float:
+            return now
+
+        registry = ProviderCircuitRegistry(
+            2,
+            failure_threshold=2,
+            cooldown_seconds=10.0,
+            clock=_clock,
+        )
+        assert registry.state(0) == CircuitState.CLOSED
+        registry.record_transport_failure(0)
+        assert registry.state(0) == CircuitState.CLOSED
+        registry.record_transport_failure(0)
+        assert registry.state(0) == CircuitState.OPEN
+        assert registry.candidate_slots() == [1]
+
+        now += 10.0
+        assert registry.state(0) == CircuitState.HALF_OPEN
+        assert registry.candidate_slots() == [0, 1]
+        assert registry.claim_if_half_open(0) is True
+        assert registry.claim_if_half_open(0) is False
+        registry.record_success(0)
+        assert registry.state(0) == CircuitState.CLOSED
+
+        bad_citation_json = json.dumps(
+            {
+                "answer": "Cloud margin was 31.4%.",
+                "citations": [{"doc_id": "10k_2024", "page_number": 99, "quote": "31.4%"}],
+                "confidence_note": None,
+            }
+        )
+
+        async def _bad_citation_step(options: GenerationOptions | None) -> AsyncIterator[ModelStreamChunk]:
+            _ = options
+            yield ModelTextDelta(delta=bad_citation_json)
+            yield ModelCompletionDone(raw_json=bad_citation_json, input_tokens=20, output_tokens=10)
+
+        primary = _ScriptedStreamProvider(
+            [_bad_citation_step, _ok_step("Healed after validation error.")],
+            model_id="primary/model",
+        )
+        engine_registry = ProviderCircuitRegistry(
+            1,
+            failure_threshold=1,
+            cooldown_seconds=30.0,
+            clock=_clock,
+        )
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(_evidence())),
+            primary,
+            generation_policy=GenerationPolicy(hedge_delay_seconds=None, circuit_failure_threshold=1),
+            circuit_registry=engine_registry,
+            clock=_clock,
+        )
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert engine_registry.state(0) == CircuitState.CLOSED
 
 
 class TestAccessGate:
@@ -892,6 +1709,43 @@ class TestQueryVisualReading:
         assert len(reader.calls) == 1
         _, user_msg = provider.captured_messages[0]
         assert "[Query-Time Visual Inspection of Original Page Images]" not in user_msg.content
+
+    async def test_inspect_visual_pages_respects_budget_and_fails_open_on_timeout(self) -> None:
+        class _SlowVisualReader:
+            @property
+            def model_id(self) -> str:
+                return "slow/vlm"
+
+            async def read_visual_pages(
+                self,
+                *,
+                query: str,
+                pages: Sequence[tuple[str, int, bytes]],
+            ) -> str:
+                _ = (query, pages)
+                await asyncio.sleep(0.2)
+                return "Should time out before returning"
+
+        evidence = _evidence()
+        store = _FakePageImageStore({("10k_2024", 12): b"png-12"})
+        provider = _FakeProvider([_good_json_payload("Text fallback succeeded.")])
+        engine = QueryEngine(
+            cast(Corpus, _StubCorpus(evidence, ProfileName.V3_HARDENED)),
+            provider,
+            visual_reader=_SlowVisualReader(),
+            page_image_store=store,
+            generation_policy=GenerationPolicy(
+                visual_inspection_budget_seconds=0.02,
+                hedge_delay_seconds=None,
+            ),
+        )
+
+        visual_text = await engine._inspect_visual_pages(evidence, deadline=engine._clock() + 10.0)
+        assert visual_text == ""
+
+        outcome = await engine.ask(QueryRequest(query="What was Cloud margin?")).collect()
+        assert isinstance(outcome, AnsweredOutcome)
+        assert outcome.answer.answer == "Text fallback succeeded."
 
 
 class TestDirectoryPdfPageImageStore:

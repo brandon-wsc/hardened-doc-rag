@@ -39,6 +39,7 @@ from hardened_doc_rag.types import (
     DomainId,
     EmbedPurpose,
     FailedOutcome,
+    GenerationOptions,
     GroundedEvidence,
     ModelCompletionDone,
     ModelStreamChunk,
@@ -102,8 +103,9 @@ class _ScriptedProvider:
         messages: Sequence[ChatMessage],
         *,
         json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
     ) -> AsyncIterator[ModelStreamChunk]:
-        _ = (messages, json_schema)
+        _ = (messages, json_schema, options)
         raw = self._payloads[self.calls]
         self.calls += 1
         mid = max(1, len(raw) // 2)
