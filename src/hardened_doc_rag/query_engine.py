@@ -24,6 +24,7 @@ from hardened_doc_rag.types import (
     AnsweredOutcome,
     ChatMessage,
     CitedAnswer,
+    DomainId,
     FailedOutcome,
     FailureKind,
     FinishReason,
@@ -717,6 +718,10 @@ class QueryEngine:
     def ask(self, request: QueryRequest) -> QueryStream:
         """Execute one grounded query. Stream events via `async for` or `await .collect()`."""
         return QueryStream(lambda: self._execute(request))
+
+    async def list_domains(self) -> tuple[DomainId, ...]:
+        """Return sorted distinct indexed domains for the active corpus profile."""
+        return await self._corpus.list_domains()
 
     async def _inspect_visual_pages(
         self,

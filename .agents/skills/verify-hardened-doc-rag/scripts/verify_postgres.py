@@ -601,6 +601,33 @@ async def _seed_verify_10k(
     return corpus
 
 
+async def _seed_verify_health(
+    pool: AsyncConnectionPool,
+    provider: _DeterministicProvider,
+) -> Corpus:
+    health_md = (
+        "## Clinical Trial Efficacy\n\n"
+        "Phase III oncology cohort outcomes demonstrated 78.5% progression-free survival "
+        "across 420 enrolled patients with manageable toxicity profiles."
+    )
+    corpus = Corpus(
+        pool,
+        provider,
+        profile=PROFILES[ProfileName.V3_HARDENED],
+        extractor=_StaticExtractor(
+            {"verify_health": [ExtractedRawPage(page_number=1, markdown=health_md, parser_used="docling")]}
+        ),
+    )
+    await corpus.ensure_ready()
+    source = PdfSource(
+        doc_id=DocId("verify_health"),
+        domain=DomainId("healthcare"),
+        raw_bytes=b"%PDF-health-v1",
+    )
+    await corpus.ingest([source], force_reingest=True)
+    return corpus
+
+
 async def _prove_hybrid_refusal(pool: AsyncConnectionPool, provider: _DeterministicProvider) -> dict[str, Any]:
     corpus = await _seed_verify_10k(pool, provider)
 
@@ -996,6 +1023,64 @@ async def _wait_for_socket_event(
         await asyncio.sleep(0.05)
 
 
+async def _open_chainlit_socket(
+    socketio_mod: Any,
+    client: httpx.AsyncClient,
+    base_url: str,
+    *,
+    chat_profile: str | None,
+) -> tuple[Any, list[tuple[str, Any]], str, str, str]:
+    login = await client.get(f"/api/me?token={_VERIFY_MAGIC_TOKEN}")
+    _require(
+        login.status_code == 303,
+        f"Expected magic link 303, got {login.status_code}",
+    )
+    rag_cookie = f"{COOKIE_NAME}={_cookie_value(login, COOKIE_NAME)}"
+    jwt_resp = await client.post("/chat/auth/header", headers={"Cookie": rag_cookie})
+    _require(
+        jwt_resp.status_code == 200,
+        f"Expected /chat/auth/header 200, got {jwt_resp.status_code}: {jwt_resp.text[:300]}",
+    )
+    access_token = _cookie_value(jwt_resp, "access_token")
+    events: list[tuple[str, Any]] = []
+
+    def _capture(event_name: str) -> Callable[..., None]:
+        def _handler(*args: Any) -> None:
+            events.append((event_name, args[0] if len(args) == 1 else list(args)))
+
+        return _handler
+
+    sio = socketio_mod.AsyncClient(reconnection=False, logger=False, engineio_logger=False)
+    for event_name in (
+        "new_message",
+        "update_message",
+        "stream_start",
+        "stream_token",
+        "element",
+        "task_start",
+        "task_end",
+    ):
+        sio.on(event_name, _capture(event_name))
+
+    session_id = uuid4().hex
+    await sio.connect(
+        base_url,
+        headers={"Cookie": f"{rag_cookie}; access_token={access_token}"},
+        auth={
+            "sessionId": session_id,
+            "clientType": "webapp",
+            "userEnv": None,
+            "chatProfile": chat_profile,
+            "threadId": None,
+        },
+        transports=["websocket"],
+        socketio_path="/chat/ws/socket.io",
+        wait_timeout=20,
+    )
+    await sio.emit("connection_successful")
+    return sio, events, rag_cookie, access_token, session_id
+
+
 async def _prove_chainlit_ui(
     pool: AsyncConnectionPool,
     database_url: str,
@@ -1012,6 +1097,7 @@ async def _prove_chainlit_ui(
         ) from exc
 
     await _seed_verify_10k(pool, provider)
+    await _seed_verify_health(pool, provider)
 
     scratch = scratch_dir / "chainlit-ui"
     chainlit_app_root = scratch / "chainlit_app"
@@ -1036,7 +1122,7 @@ async def _prove_chainlit_ui(
             daily_global_budget=10,
         )
         serve_proc = await _start_serve(port=port, env=env, log_path=log_path, with_ui=True)
-        sio: Any = None
+        sockets: list[Any] = []
         events: list[tuple[str, Any]] = []
         failed = False
         try:
@@ -1105,6 +1191,25 @@ async def _prove_chainlit_ui(
                     f"{settings_resp.text[:300]}",
                 )
                 settings = settings_resp.json()
+                raw_profiles = settings.get("chatProfiles")
+                chat_profiles = (
+                    [item for item in raw_profiles if isinstance(item, dict)]
+                    if isinstance(raw_profiles, list)
+                    else []
+                )
+                chat_profile_names = [str(item.get("name")) for item in chat_profiles]
+                _require(
+                    chat_profile_names == ["finance", "healthcare", "all"],
+                    f"Unexpected Chainlit chatProfiles: {chat_profiles}",
+                )
+                finance_profile = next(
+                    (item for item in chat_profiles if item.get("name") == "finance"),
+                    None,
+                )
+                _require(
+                    finance_profile is not None and finance_profile.get("default") is True,
+                    f"Expected finance chatProfile to be default: {chat_profiles}",
+                )
                 raw_starters = settings.get("starters")
                 starter_labels = (
                     [str(item.get("label")) for item in raw_starters if isinstance(item, dict)]
@@ -1126,6 +1231,7 @@ async def _prove_chainlit_ui(
                 sio = socketio.AsyncClient(
                     reconnection=False, logger=False, engineio_logger=False
                 )
+                sockets.append(sio)
                 for event_name in (
                     "new_message",
                     "update_message",
@@ -1242,13 +1348,52 @@ async def _prove_chainlit_ui(
                     "Chainlit rate-limited turn must not call generator stub",
                 )
 
+                sio_health, health_events, _, _, _ = await _open_chainlit_socket(
+                    socketio, client, base_url, chat_profile="healthcare"
+                )
+                sockets.append(sio_health)
+                calls_before_health = state.chat_call_count
+                await sio_health.emit(
+                    "client_message",
+                    _chainlit_message_payload("What was Cloud operating margin?"),
+                )
+                await _wait_for_socket_event(
+                    health_events,
+                    lambda name, data: name in ("new_message", "update_message")
+                    and isinstance(data, dict)
+                    and str(data.get("output", "")).startswith("I cannot answer this question"),
+                )
+                _require(
+                    state.chat_call_count == calls_before_health,
+                    "Healthcare-scoped finance query must refuse without calling generator stub",
+                )
+
+                sio_all, all_events, _, _, _ = await _open_chainlit_socket(
+                    socketio, client, base_url, chat_profile="all"
+                )
+                sockets.append(sio_all)
+                await sio_all.emit(
+                    "client_message",
+                    _chainlit_message_payload("What was Cloud operating margin?"),
+                )
+                _, all_answer_step = await _wait_for_socket_event(
+                    all_events,
+                    lambda name, data: name == "update_message"
+                    and isinstance(data, dict)
+                    and "31.4%" in str(data.get("output", "")),
+                )
+                _require(
+                    "31.4%" in str(all_answer_step.get("output", "")),
+                    f"Expected All Domains profile to answer with 31.4%: {all_answer_step}",
+                )
+
         except BaseException:
             failed = True
             raise
         finally:
-            if sio is not None:
+            for sock in sockets:
                 with contextlib.suppress(Exception):
-                    await sio.disconnect()
+                    await sock.disconnect()
             await _stop_process(serve_proc)
             if failed:
                 sys.stderr.write(f"--- chainlit serve log ---\n{_read_tail(log_path, 12000)}\n")
@@ -1261,6 +1406,7 @@ async def _prove_chainlit_ui(
         "chat_shell_status": 200,
         "chainlit_require_login": True,
         "chainlit_header_auth": True,
+        "chat_profile_names": chat_profile_names,
         "starter_labels": starter_labels,
         "chainlit_jwt_exchange_status": 200,
         "socket_connected": True,
@@ -1283,6 +1429,8 @@ async def _prove_chainlit_ui(
         "ood_refusal_message": str(refused_step.get("output", "")),
         "llm_calls_on_ood": 0,
         "rate_limit_message": str(limited_message.get("output", "")),
+        "switched_domain_refused": True,
+        "all_domains_answered": True,
         "event_sequence": event_sequence,
     }
 

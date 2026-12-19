@@ -1993,3 +1993,18 @@ class Corpus:
             table_chunks=int(table_chunks or 0),
             recent_quarantines=records,
         )
+
+    async def list_domains(self) -> tuple[DomainId, ...]:
+        """Return sorted distinct indexed domains for the active corpus profile."""
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT DISTINCT domain
+                FROM document_chunks
+                WHERE profile = %s
+                ORDER BY domain ASC
+                """,
+                (self._profile.name.value,),
+            )
+            rows = await cur.fetchall()
+        return tuple(DomainId(str(row[0])) for row in rows if row and str(row[0]).strip())
