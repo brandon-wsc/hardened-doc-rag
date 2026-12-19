@@ -17,7 +17,7 @@ import re
 import struct
 import time
 from collections import Counter
-from collections.abc import Callable, Container, Iterable, Sequence, Sized
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence, Sized
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -325,7 +325,7 @@ ORDER BY page_number ASC, chunk_index ASC;
 @dataclass(frozen=True, slots=True)
 class DocumentIngestStatus:
     doc_id: DocId
-    file_sha256: Sha256Hex
+    file_sha256: Sha256Hex | None
     skipped_idempotent: bool
     indexed_pages: int
     quarantined_pages: int
@@ -345,15 +345,16 @@ def _format_exception(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _failed_document_status(
-    doc_id: DocId,
-    *,
-    file_sha256: Sha256Hex,
-    error: str,
-) -> DocumentIngestStatus:
+def _next_source(
+    iterator: Iterator[PdfSource | PdfReadFailure],
+) -> PdfSource | PdfReadFailure | None:
+    return next(iterator, None)
+
+
+def _failed_document_status(doc_id: DocId, *, error: str) -> DocumentIngestStatus:
     return DocumentIngestStatus(
         doc_id=doc_id,
-        file_sha256=file_sha256,
+        file_sha256=None,
         skipped_idempotent=False,
         indexed_pages=0,
         quarantined_pages=0,
@@ -1198,8 +1199,6 @@ class _DoclingWithFallbackExtractor:
     async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
         try:
             return await asyncio.to_thread(self._extract_with_docling, source)
-        except ParserUnavailableError:
-            raise
         except Exception as exc:
             if not self._allow_fallback:
                 raise
@@ -1641,32 +1640,18 @@ class Corpus:
         failed_total = 0
         started_at = time.monotonic()
 
-        for done, source in enumerate(sources, start=1):
-            if isinstance(source, PdfReadFailure):
-                if not continue_on_error:
-                    raise source.cause
-                status = _failed_document_status(
-                    source.doc_id,
-                    file_sha256=Sha256Hex(""),
-                    error=_format_exception(source.cause),
-                )
-            else:
-                try:
-                    status = await self._ingest_single(source, force_reingest=force_reingest)
-                except ParserUnavailableError:
-                    raise
-                except _DocumentIngestFailed as failure:
-                    if not continue_on_error:
-                        raise failure.cause from None
-                    status = failure.status
-                except Exception as exc:
-                    if not continue_on_error:
-                        raise
-                    status = _failed_document_status(
-                        source.doc_id,
-                        file_sha256=Sha256Hex(""),
-                        error=_format_exception(exc),
-                    )
+        iterator = iter(sources)
+        done = 0
+        while True:
+            source = await asyncio.to_thread(_next_source, iterator)
+            if source is None:
+                break
+            done += 1
+            status = await self._ingest_source_status(
+                source,
+                force_reingest=force_reingest,
+                continue_on_error=continue_on_error,
+            )
             statuses.append(status)
             indexed_total += status.indexed_pages
             quarantined_total += status.quarantined_pages
@@ -1688,6 +1673,36 @@ class Corpus:
                     )
                 )
         return IngestReport(profile=self._profile.name, documents=tuple(statuses))
+
+    async def _ingest_source_status(
+        self,
+        source: PdfSource | PdfReadFailure,
+        *,
+        force_reingest: bool,
+        continue_on_error: bool,
+    ) -> DocumentIngestStatus:
+        if isinstance(source, PdfReadFailure):
+            if not continue_on_error:
+                raise source.cause
+            return _failed_document_status(
+                source.doc_id,
+                error=_format_exception(source.cause),
+            )
+        try:
+            return await self._ingest_single(source, force_reingest=force_reingest)
+        except ParserUnavailableError:
+            raise
+        except _DocumentIngestFailed as failure:
+            if not continue_on_error:
+                raise failure.cause from None
+            return failure.status
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            return _failed_document_status(
+                source.doc_id,
+                error=_format_exception(exc),
+            )
 
     async def _ingest_single(
         self,

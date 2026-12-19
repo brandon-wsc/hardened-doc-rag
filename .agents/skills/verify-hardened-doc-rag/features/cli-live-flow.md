@@ -1,13 +1,13 @@
 # Feature: CLI Live Flow (`ingest` / `eval` / `serve`)
 
 ## Sub-features
-- `hardened-rag ingest <pdf> --domain finance --profile v3_hardened --no-vlm`: extracts a real PDF (PyMuPDF-generated) via `Corpus.ingest`, writes rows to `document_chunks`
+- `hardened-rag ingest <pdf> --domain finance --profile v3_hardened --no-vlm --allow-fallback-parser`: extracts a real PDF (PyMuPDF-generated) via `Corpus.ingest`, writes rows to `document_chunks`
 - Idempotent re-ingest: second `ingest` of the same PDF reports `skipped_idempotent: true` and `total_indexed_pages: 0`
 - `hardened-rag eval --dataset <jsonl> --profiles v3_hardened --top-k 2 --limit 1 --no-judge --no-rerank --no-query-vlm --concurrency 1`: runs a real eval case through retrieval + generation
 - `hardened-rag serve --host 127.0.0.1 --port <free> --no-ui`: `/healthz`, `/api/me` auth, Magic Link 303 + session cookie, `POST /api/query` SSE (in-domain `retrieval`/`answer`, OOD `refused` with 0 generator calls)
 
 ## How to get to it (user POV)
-From the repo root with Postgres and `.env` configured, an operator runs `hardened-rag ingest report.pdf --domain finance --profile v3_hardened`, re-runs it (no-op), runs `hardened-rag eval --dataset cases.jsonl ...`, then runs `hardened-rag serve` and calls `GET /healthz`, `GET /api/me?token=<MAGIC_TOKEN>` (to get the `rag_demo_session` cookie), and `POST /api/query` with that cookie.
+From the repo root with Postgres and `.env` configured, an operator runs `hardened-rag ingest report.pdf --domain finance --profile v3_hardened`, re-runs it (no-op), runs `hardened-rag eval --dataset cases.jsonl ...`, then runs `hardened-rag serve` and calls `GET /healthz`, `GET /api/me?token=<MAGIC_TOKEN>` (to get the `rag_demo_session` cookie), and `POST /api/query` with that cookie. Without Docling installed, add `--allow-fallback-parser` to use PyMuPDF+pdfplumber explicitly.
 
 ## Driving it with verify_postgres.py
 ```bash

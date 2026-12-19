@@ -814,6 +814,7 @@ async def _prove_cli_flow(
             "--profile",
             "v3_hardened",
             "--no-vlm",
+            "--allow-fallback-parser",
         ]
         ingest_rc, ingest_out, ingest_err = await _run_cli(ingest_args, env=env)
         _require(

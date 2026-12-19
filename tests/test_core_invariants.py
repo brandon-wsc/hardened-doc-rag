@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -1013,6 +1014,31 @@ class TestDoclingExtractorAndParseCacheHardening:
             await corpus.ingest([source])
         assert pool.staging_rows == {}
 
+    async def test_allow_fallback_uses_pymupdf_when_docling_missing(self) -> None:
+        def _missing_docling_factory() -> Any:
+            raise ModuleNotFoundError("No module named 'docling'")
+
+        class _FallbackStubExtractor(_DoclingWithFallbackExtractor):
+            def _extract_with_pymupdf_pdfplumber(
+                self, source: PdfSource
+            ) -> list[ExtractedRawPage]:
+                _ = source
+                return [
+                    ExtractedRawPage(
+                        page_number=1,
+                        markdown="Fallback extracted financial prose exceeding forty characters.",
+                        parser_used="pymupdf_pdfplumber",
+                    )
+                ]
+
+        extractor = _FallbackStubExtractor(
+            allow_fallback=True,
+            converter_factory=_missing_docling_factory,
+        )
+        pages = await extractor.extract_pages(_sample_source())
+
+        assert [page.parser_used for page in pages] == ["pymupdf_pdfplumber"]
+
     async def test_conversion_import_error_is_quarantined_without_aborting_batch(self) -> None:
         class _ImportFailingConverter:
             def convert(self, stream: Any) -> Any:
@@ -1259,6 +1285,38 @@ class TestStreamingIngestIsolationAndProgress:
         assert skipped_report.documents[0].skipped_idempotent is True
         assert progress_no_total[0].startswith("[1] doc_ok_1 skipped")
         assert "eta=" not in progress_no_total[0]
+
+    async def test_ingest_advances_source_iterator_off_event_loop_thread(self) -> None:
+        main_thread = threading.get_ident()
+        iterator_threads: list[int] = []
+        pages_by_doc = {
+            "doc_offload": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+                    parser_used="docling",
+                )
+            ]
+        }
+
+        def _gen_sources() -> Any:
+            iterator_threads.append(threading.get_ident())
+            yield PdfSource(
+                doc_id=DocId("doc_offload"),
+                domain=DomainId("finance"),
+                raw_bytes=b"%PDF-offload",
+            )
+
+        corpus = Corpus(
+            _InMemoryStagingPool(),
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        report = await corpus.ingest(_gen_sources())
+
+        assert report.total_indexed_pages == 1
+        assert iterator_threads
+        assert iterator_threads[0] != main_thread
 
     async def test_failed_document_reports_partially_indexed_pages(self) -> None:
         pool = _InMemoryStagingPool()
