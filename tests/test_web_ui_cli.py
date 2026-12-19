@@ -16,11 +16,17 @@ from typer.testing import CliRunner
 
 from hardened_doc_rag.access import COOKIE_NAME, AccessGate, AccessPolicy
 from hardened_doc_rag.chainlit_ui import (
+    ALL_DOMAINS_PROFILE,
     SHOWCASE_STARTERS,
+    DomainProfileSpec,
     _handle_query_event,
+    _load_available_domains,
+    build_domain_profiles,
     format_citation_cards,
+    format_domain_label,
     format_retrieval_step,
     resolve_header_session,
+    resolve_selected_domain,
 )
 from hardened_doc_rag.cli import app as cli_app
 from hardened_doc_rag.cli import load_pdf_sources
@@ -70,9 +76,15 @@ TEST_HMAC_SECRET = "b" * 32
 
 
 class _FakeCorpus:
-    def __init__(self, decision: RetrievalDecision) -> None:
+    def __init__(
+        self,
+        decision: RetrievalDecision,
+        *,
+        domains: Sequence[DomainId] = (DomainId("finance"),),
+    ) -> None:
         self.profile = PROFILES[ProfileName.V3_HARDENED]
         self._decision = decision
+        self._domains = tuple(domains)
 
     async def retrieve(
         self,
@@ -83,6 +95,9 @@ class _FakeCorpus:
     ) -> RetrievalDecision:
         _ = (query, filters, top_k)
         return self._decision
+
+    async def list_domains(self) -> tuple[DomainId, ...]:
+        return self._domains
 
 
 class _ScriptedProvider:
@@ -636,6 +651,153 @@ class TestChainlitUiHelpers:
             FailedOutcome(error_message="boom", trace=trace, attempts_used=3),
         )
         assert "boom" in reply.content
+
+    def test_format_domain_label(self) -> None:
+        assert format_domain_label("finance") == "Finance"
+        assert format_domain_label("clinical_trials-v2") == "Clinical Trials V2"
+        assert format_domain_label("crm") == "CRM"
+        assert format_domain_label("enterprise_crm-ops") == "Enterprise CRM Ops"
+        assert format_domain_label("  __finance--  ") == "Finance"
+
+    def test_build_domain_profiles_single_multi_empty_and_default_fallback(self) -> None:
+        empty_profiles = build_domain_profiles((), default_domain=DomainId("finance"))
+        assert empty_profiles == [
+            DomainProfileSpec(
+                name="finance",
+                display_name="Finance",
+                markdown_description="Search indexed **Finance** documents.",
+                default=True,
+            )
+        ]
+
+        single_profiles = build_domain_profiles(
+            (DomainId("finance"), DomainId("finance")),
+            default_domain=DomainId("finance"),
+        )
+        assert [p.name for p in single_profiles] == ["finance"]
+        assert single_profiles[0].default is True
+
+        multi_profiles = build_domain_profiles(
+            (DomainId("healthcare"), DomainId("crm"), DomainId("finance")),
+            default_domain=DomainId("finance"),
+        )
+        assert [p.name for p in multi_profiles] == ["crm", "finance", "healthcare", ALL_DOMAINS_PROFILE]
+        assert [p.display_name for p in multi_profiles] == [
+            "CRM",
+            "Finance",
+            "Healthcare",
+            "All Domains",
+        ]
+        assert [p.default for p in multi_profiles] == [False, True, False, False]
+
+        missing_default_profiles = build_domain_profiles(
+            (DomainId("legal"), DomainId("healthcare")),
+            default_domain=DomainId("finance"),
+        )
+        assert [p.name for p in missing_default_profiles] == [
+            "healthcare",
+            "legal",
+            ALL_DOMAINS_PROFILE,
+        ]
+        assert [p.default for p in missing_default_profiles] == [True, False, False]
+
+    def test_resolve_selected_domain(self) -> None:
+        available = (DomainId("finance"), DomainId("healthcare"))
+        default = DomainId("finance")
+
+        assert resolve_selected_domain(None, available_domains=available, default_domain=default) == DomainId("finance")
+        assert resolve_selected_domain("   ", available_domains=available, default_domain=default) == DomainId("finance")
+        assert resolve_selected_domain("healthcare", available_domains=available, default_domain=default) == DomainId("healthcare")
+        assert resolve_selected_domain(ALL_DOMAINS_PROFILE, available_domains=available, default_domain=default) is None
+        assert resolve_selected_domain("tampered", available_domains=available, default_domain=default) == DomainId("finance")
+        assert resolve_selected_domain(
+            "tampered",
+            available_domains=(DomainId("healthcare"), DomainId("legal")),
+            default_domain=default,
+        ) == DomainId("healthcare")
+        assert resolve_selected_domain(
+            "custom_domain",
+            available_domains=(),
+            default_domain=default,
+        ) == DomainId("custom_domain")
+
+    async def test_query_engine_list_domains_and_error_fallback(self) -> None:
+        evidence = GroundedEvidence(
+            query="q",
+            chunks=(_sample_chunk(),),
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        fake_corpus = _FakeCorpus(
+            evidence,
+            domains=(DomainId("finance"), DomainId("healthcare")),
+        )
+        engine = QueryEngine(cast(Corpus, fake_corpus), _ScriptedProvider([]))
+        assert await engine.list_domains() == (DomainId("finance"), DomainId("healthcare"))
+
+        class _GoodRuntime:
+            def __init__(self, eng: QueryEngine) -> None:
+                self.engine = eng
+
+        assert await _load_available_domains(_GoodRuntime(engine)) == (
+            DomainId("finance"),
+            DomainId("healthcare"),
+        )
+
+        class _BrokenEngine:
+            async def list_domains(self) -> tuple[DomainId, ...]:
+                raise RuntimeError("db unavailable")
+
+        class _BrokenRuntime:
+            engine = _BrokenEngine()
+
+        assert await _load_available_domains(_BrokenRuntime()) == ()
+
+    async def test_corpus_list_domains_filters_by_profile(self) -> None:
+        executed: list[tuple[str, tuple[Any, ...]]] = []
+
+        class _FakeCursor:
+            async def __aenter__(self) -> _FakeCursor:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+                executed.append((sql, params))
+
+            async def fetchall(self) -> list[tuple[Any, ...]]:
+                return [("crm",), ("finance",), ("  ",), ("healthcare",)]
+
+        class _FakeConn:
+            def cursor(self) -> _FakeCursor:
+                return _FakeCursor()
+
+            async def __aenter__(self) -> _FakeConn:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        class _FakePool:
+            def connection(self) -> _FakeConn:
+                return _FakeConn()
+
+        corpus = Corpus(
+            cast(Any, _FakePool()),
+            _ScriptedProvider([]),
+            profile=PROFILES[ProfileName.V3_HARDENED],
+        )
+        domains = await corpus.list_domains()
+        assert domains == (DomainId("crm"), DomainId("finance"), DomainId("healthcare"))
+        assert len(executed) == 1
+        sql, params = executed[0]
+        assert "SELECT DISTINCT domain" in sql
+        assert "FROM document_chunks" in sql
+        assert "WHERE profile = %s" in sql
+        assert params == (ProfileName.V3_HARDENED.value,)
 
 
 class TestCliHelpers:
