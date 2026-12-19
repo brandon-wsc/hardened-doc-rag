@@ -65,6 +65,7 @@ from hardened_doc_rag.types import (
     Sha256Hex,
     StagingId,
     Vector,
+    VerifiedChunk,
 )
 
 
@@ -1011,6 +1012,26 @@ class TestDoclingExtractorAndParseCacheHardening:
             await corpus.ingest([source])
         assert pool.staging_rows == {}
 
+    async def test_conversion_import_error_is_quarantined_without_aborting_batch(self) -> None:
+        class _ImportFailingConverter:
+            def convert(self, stream: Any) -> Any:
+                _ = stream
+                raise ImportError("No module named 'docling_ocr_backend'")
+
+        extractor = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            converter_factory=_ImportFailingConverter,
+        )
+        pool = _InMemoryStagingPool()
+        corpus = Corpus(pool, _FakeEmbedProvider(), extractor=extractor)
+        report = await corpus.ingest([_sample_source()], continue_on_error=True)
+
+        assert report.failed_documents == 0
+        assert report.documents[0].quarantined_pages == 1
+        assert report.documents[0].quarantine_breakdown == {
+            QuarantineReason.UNPARSEABLE_CONTAINER: 1
+        }
+
     async def test_docling_converter_instance_is_reused_across_documents(self) -> None:
         factory_calls = 0
         convert_calls = 0
@@ -1237,6 +1258,121 @@ class TestStreamingIngestIsolationAndProgress:
         assert skipped_report.documents[0].skipped_idempotent is True
         assert progress_no_total[0].startswith("[1] doc_ok_1 skipped")
         assert "eta=" not in progress_no_total[0]
+
+    async def test_failed_document_reports_partially_indexed_pages(self) -> None:
+        pool = _InMemoryStagingPool()
+        pages_by_doc = {
+            "doc_partial": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+                    parser_used="docling",
+                ),
+                ExtractedRawPage(
+                    page_number=2,
+                    markdown="Balance sheet overview covering cash equivalents and short-term debt.",
+                    parser_used="docling",
+                ),
+            ]
+        }
+
+        class _FailAfterFirstPersist(Corpus):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._persist_calls = 0
+
+            async def _persist_indexed_page(
+                self,
+                page: CleanedPage,
+                chunks: Sequence[VerifiedChunk],
+                vectors: Sequence[Sequence[float]],
+            ) -> StagingId:
+                self._persist_calls += 1
+                if self._persist_calls > 1:
+                    raise RuntimeError("persist failed mid-document")
+                return await super()._persist_indexed_page(page, chunks, vectors)
+
+        corpus = _FailAfterFirstPersist(
+            pool,
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        report = await corpus.ingest(
+            [
+                PdfSource(
+                    doc_id=DocId("doc_partial"),
+                    domain=DomainId("finance"),
+                    raw_bytes=b"%PDF-persist",
+                )
+            ],
+            continue_on_error=True,
+        )
+
+        status = report.documents[0]
+        assert status.error == "RuntimeError: persist failed mid-document"
+        assert status.indexed_pages == 1
+        assert status.chunks_written == 1
+        assert status.quarantined_pages == 0
+        assert status.parser_breakdown == {"docling": 2}
+        assert report.total_indexed_pages == 1
+
+    async def test_failed_document_reports_partial_quarantine_counts(self) -> None:
+        pool = _InMemoryStagingPool()
+        duplicate_markdown = (
+            "Quarterly revenue report detailing cloud growth across enterprise accounts."
+        )
+        unique_markdown = (
+            "Balance sheet overview covering cash equivalents and short-term debt."
+        )
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="finance",
+            doc_id="doc_other",
+            page_number=1,
+            markdown=duplicate_markdown,
+        )
+        pages_by_doc = {
+            "doc_partial": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown=duplicate_markdown,
+                    parser_used="docling",
+                ),
+                ExtractedRawPage(
+                    page_number=2,
+                    markdown=unique_markdown,
+                    parser_used="docling",
+                ),
+            ]
+        }
+
+        class _FailingEmbedProvider(_FakeEmbedProvider):
+            async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+                _ = (texts, purpose)
+                raise RuntimeError("embed endpoint unavailable")
+
+        corpus = Corpus(
+            pool,
+            _FailingEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        report = await corpus.ingest(
+            [
+                PdfSource(
+                    doc_id=DocId("doc_partial"),
+                    domain=DomainId("finance"),
+                    raw_bytes=b"%PDF-quarantine",
+                )
+            ],
+            continue_on_error=True,
+        )
+
+        status = report.documents[0]
+        assert status.error == "RuntimeError: embed endpoint unavailable"
+        assert status.indexed_pages == 0
+        assert status.quarantined_pages == 1
+        assert status.quarantine_breakdown == {QuarantineReason.EXACT_DUPLICATE: 1}
+        assert status.parser_breakdown == {"docling": 2}
 
     async def test_continue_on_error_still_propagates_parser_unavailable(self) -> None:
         def _missing_docling_factory() -> Any:

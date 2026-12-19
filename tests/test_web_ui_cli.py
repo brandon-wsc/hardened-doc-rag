@@ -55,6 +55,8 @@ from hardened_doc_rag.types import (
     ModelStreamChunk,
     ModelTextDelta,
     ProfileName,
+    ProviderError,
+    ProviderErrorKind,
     RefusalReason,
     RefusedOutcome,
     RefusedRetrieval,
@@ -922,6 +924,63 @@ class TestCliHelpers:
 
         flat_paths = discover_pdf_paths(tmp_path, recursive=False)
         assert [p.name for p in flat_paths] == ["top.pdf"]
+
+    def test_discover_pdf_paths_rejects_duplicate_stems(self, tmp_path: pathlib.Path) -> None:
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
+        (tmp_path / "a" / "report.pdf").write_bytes(b"%PDF-a")
+        (tmp_path / "b" / "report.pdf").write_bytes(b"%PDF-b")
+
+        with pytest.raises(ValueError, match="same doc_id"):
+            discover_pdf_paths(tmp_path, recursive=True)
+
+        (tmp_path / "top.pdf").write_bytes(b"%PDF-top")
+        assert [p.name for p in discover_pdf_paths(tmp_path, recursive=False)] == ["top.pdf"]
+
+    def test_write_failures_manifest_clears_stale_file_without_failures(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        manifest = tmp_path / "failures.jsonl"
+        manifest.write_text('{"doc_id": "stale"}\n', encoding="utf-8")
+
+        cli_module._write_failures_manifest(
+            manifest,
+            domain="finance",
+            documents=[{"doc_id": "ok", "indexed_pages": 1}],
+        )
+        assert not manifest.exists()
+
+        cli_module._write_failures_manifest(
+            manifest,
+            domain="finance",
+            documents=[{"doc_id": "bad", "error": "boom"}],
+        )
+        assert json.loads(manifest.read_text(encoding="utf-8")) == {
+            "doc_id": "bad",
+            "domain": "finance",
+            "error": "boom",
+        }
+
+    def test_cli_ingest_surfaces_provider_error_in_fail_fast(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdf_path = tmp_path / "sample.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 sample")
+
+        async def _provider_failing_run_ingest(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            raise ProviderError(
+                "rate limited",
+                kind=ProviderErrorKind.RATE_LIMITED,
+                retryable=True,
+                status_code=429,
+            )
+
+        monkeypatch.setattr(cli_module, "_run_ingest", _provider_failing_run_ingest)
+        result = CliRunner().invoke(cli_app, ["ingest", str(pdf_path), "--fail-fast"])
+
+        assert result.exit_code == 1
+        assert "Error: rate limited" in result.output
 
     def test_iter_pdf_sources_reads_lazily_one_file_at_a_time(self, tmp_path: pathlib.Path) -> None:
         pdf_a = tmp_path / "a.pdf"

@@ -37,7 +37,14 @@ from hardened_doc_rag.providers import (
     make_visual_describer,
 )
 from hardened_doc_rag.query_engine import QueryEngine
-from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
+from hardened_doc_rag.types import (
+    PROFILES,
+    DocId,
+    DomainId,
+    PdfSource,
+    ProfileName,
+    ProviderError,
+)
 from hardened_doc_rag.web import create_app_from_env, make_db_pool
 
 __all__ = [
@@ -72,6 +79,19 @@ def discover_pdf_paths(path: pathlib.Path, *, recursive: bool = True) -> list[pa
     )
     if not pdf_files:
         raise ValueError(f"No PDF files found at: {path}")
+    by_stem: dict[str, list[pathlib.Path]] = {}
+    for pdf_file in pdf_files:
+        by_stem.setdefault(pdf_file.stem, []).append(pdf_file)
+    duplicates = {stem: files for stem, files in by_stem.items() if len(files) > 1}
+    if duplicates:
+        detail = "; ".join(
+            f"{stem}: {', '.join(str(f) for f in files)}"
+            for stem, files in sorted(duplicates.items())
+        )
+        raise ValueError(
+            "Duplicate PDF file stems map to the same doc_id "
+            f"(rename the files or use --no-recursive): {detail}"
+        )
     return pdf_files
 
 
@@ -166,6 +186,7 @@ def _write_failures_manifest(
 ) -> None:
     failed_docs = [doc for doc in documents if doc.get("error")]
     if not failed_docs:
+        failures_output.unlink(missing_ok=True)
         return
     failures_output.parent.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -256,7 +277,7 @@ def ingest(
                 settings=AppSettings(),
             )
         )
-    except (ParserUnavailableError, RuntimeError) as exc:
+    except (ParserUnavailableError, ProviderError, RuntimeError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
