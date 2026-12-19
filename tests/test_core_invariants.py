@@ -1014,6 +1014,30 @@ class TestDoclingExtractorAndParseCacheHardening:
             await corpus.ingest([source])
         assert pool.staging_rows == {}
 
+    async def test_missing_docling_preserves_existing_staging_on_revised_bytes(self) -> None:
+        def _missing_docling_factory() -> Any:
+            raise ModuleNotFoundError("No module named 'docling'")
+
+        pool = _InMemoryStagingPool()
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="finance",
+            doc_id="10k_2024",
+            page_number=1,
+            markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+        )
+        existing_row = dict(pool.staging_rows)
+        extractor = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            converter_factory=_missing_docling_factory,
+        )
+        corpus = Corpus(pool, _FakeEmbedProvider(), extractor=extractor)
+
+        with pytest.raises(ParserUnavailableError):
+            await corpus.ingest([_sample_source()])
+
+        assert pool.staging_rows == existing_row
+
     async def test_allow_fallback_uses_pymupdf_when_docling_missing(self) -> None:
         def _missing_docling_factory() -> Any:
             raise ModuleNotFoundError("No module named 'docling'")

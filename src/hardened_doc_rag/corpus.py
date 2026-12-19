@@ -1735,7 +1735,7 @@ class Corpus:
         force_reingest: bool,
         progress: _DocumentIngestProgress,
     ) -> DocumentIngestStatus:
-        terminal_pages = await self._prepare_document_staging(
+        terminal_pages, needs_staging_reset = await self._read_document_staging(
             source, file_sha=file_sha, force_reingest=force_reingest
         )
         if 0 in terminal_pages and not force_reingest:
@@ -1754,25 +1754,15 @@ class Corpus:
         except ParserUnavailableError:
             raise
         except Exception as exc:
-            q_page = _make_quarantined(
-                staging_id=StagingId(uuid4()),
-                source=source,
-                page_number=0,
-                file_sha256=file_sha,
-                content_sha256=file_sha,
-                reason=QuarantineReason.UNPARSEABLE_CONTAINER,
-                detail=f"PDF container parse failed: {exc}",
+            return await self._record_extraction_failure(
+                source,
+                file_sha=file_sha,
+                exc=exc,
+                reset_staging=needs_staging_reset,
             )
-            await self._persist_quarantine(q_page)
-            return DocumentIngestStatus(
-                doc_id=source.doc_id,
-                file_sha256=file_sha,
-                skipped_idempotent=False,
-                indexed_pages=0,
-                quarantined_pages=1,
-                chunks_written=0,
-                quarantine_breakdown={QuarantineReason.UNPARSEABLE_CONTAINER: 1},
-            )
+
+        if needs_staging_reset:
+            await self._reset_document_staging(source)
 
         if terminal_pages and len(terminal_pages) >= len(raw_pages) and not force_reingest:
             return DocumentIngestStatus(
@@ -1919,13 +1909,43 @@ class Corpus:
             self._dedup_by_domain[page.domain] = index
         index.register(page.doc_id, str(staging_id), page.content_sha256, page.minhash_signature)
 
-    async def _prepare_document_staging(
+    async def _record_extraction_failure(
+        self,
+        source: PdfSource,
+        *,
+        file_sha: Sha256Hex,
+        exc: Exception,
+        reset_staging: bool,
+    ) -> DocumentIngestStatus:
+        if reset_staging:
+            await self._reset_document_staging(source)
+        q_page = _make_quarantined(
+            staging_id=StagingId(uuid4()),
+            source=source,
+            page_number=0,
+            file_sha256=file_sha,
+            content_sha256=file_sha,
+            reason=QuarantineReason.UNPARSEABLE_CONTAINER,
+            detail=f"PDF container parse failed: {exc}",
+        )
+        await self._persist_quarantine(q_page)
+        return DocumentIngestStatus(
+            doc_id=source.doc_id,
+            file_sha256=file_sha,
+            skipped_idempotent=False,
+            indexed_pages=0,
+            quarantined_pages=1,
+            chunks_written=0,
+            quarantine_breakdown={QuarantineReason.UNPARSEABLE_CONTAINER: 1},
+        )
+
+    async def _read_document_staging(
         self,
         source: PdfSource,
         *,
         file_sha: Sha256Hex,
         force_reingest: bool,
-    ) -> set[int]:
+    ) -> tuple[set[int], bool]:
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
@@ -1937,21 +1957,27 @@ class Corpus:
             )
             rows = await cur.fetchall()
             if not rows:
-                return set()
+                return set(), False
 
             existing_shas = {row[1] for row in rows}
             if force_reingest or existing_shas != {str(file_sha)}:
-                await cur.execute(
-                    "DELETE FROM doc_staging WHERE profile = %s AND domain = %s AND doc_id = %s",
-                    (self._profile.name.value, str(source.domain), str(source.doc_id)),
-                )
-                await conn.commit()
-                dedup_index = self._dedup_by_domain.get(source.domain)
-                if dedup_index is not None:
-                    dedup_index.evict_document(source.doc_id)
-                return set()
+                return set(), True
 
-            return {int(row[0]) for row in rows if row[2] in ("INDEXED", "QUARANTINED")}
+            return (
+                {int(row[0]) for row in rows if row[2] in ("INDEXED", "QUARANTINED")},
+                False,
+            )
+
+    async def _reset_document_staging(self, source: PdfSource) -> None:
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM doc_staging WHERE profile = %s AND domain = %s AND doc_id = %s",
+                (self._profile.name.value, str(source.domain), str(source.doc_id)),
+            )
+            await conn.commit()
+        dedup_index = self._dedup_by_domain.get(source.domain)
+        if dedup_index is not None:
+            dedup_index.evict_document(source.doc_id)
 
     async def _persist_quarantine(self, page: QuarantinedPage) -> None:
         async with self._pool.connection() as conn, conn.cursor() as cur:
