@@ -1,0 +1,44 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hardened-doc-rag",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-10-01",
+  "observability": {
+    "enabled": true
+  },
+  "containers": [
+    {
+      "class_name": "RagContainer",
+      "image": "../Dockerfile",
+      "instance_type": "standard-1",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RAG_CONTAINER",
+        "class_name": "RagContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RagContainer"]
+    }
+  ],
+  "vars": {
+    "OPENAI_BASE_URL": "https://openrouter.ai/api/v1",
+    "LLM_MODEL": "deepseek/deepseek-v4.1-flash-1017",
+    "EMBEDDING_MODEL": "qwen/qwen3-embedding-8b",
+    "EMBEDDING_DIMENSIONS": "1536",
+    "RERANK_MODEL": "cohere/rerank-5-fast",
+    "SECURE_COOKIES": "true",
+    "PER_SESSION_LIMIT": "15",
+    "PER_SESSION_WINDOW_SECONDS": "600",
+    "DAILY_GLOBAL_BUDGET": "150",
+    "LOGIN_MAX_FAILURES": "5",
+    "LOGIN_FAILURE_WINDOW_SECONDS": "300"
+  }
+}

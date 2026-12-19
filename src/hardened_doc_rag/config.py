@@ -57,6 +57,7 @@ class AppSettings(BaseSettings):
     magic_token: str = Field(default="")
     access_password: str | None = Field(default=None)
     session_secret: str = Field(default="")
+    secure_cookies: bool = Field(default=False)
     per_session_limit: int = Field(default=15, ge=1)
     per_session_window_seconds: int = Field(default=600, ge=1)
     daily_global_budget: int = Field(default=150, ge=1)

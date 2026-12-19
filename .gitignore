@@ -30,3 +30,7 @@ data/*
 .DS_Store
 .idea/
 .vscode/
+
+# Cloudflare Worker build artifacts
+cloudflare/node_modules/
+cloudflare/.wrangler/

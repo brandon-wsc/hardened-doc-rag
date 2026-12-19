@@ -9,8 +9,10 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from psycopg_pool import AsyncConnectionPool
 from starlette.websockets import WebSocketDisconnect
 from typer.testing import CliRunner
 
@@ -30,6 +32,7 @@ from hardened_doc_rag.chainlit_ui import (
 )
 from hardened_doc_rag.cli import app as cli_app
 from hardened_doc_rag.cli import load_pdf_sources
+from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
@@ -66,7 +69,9 @@ from hardened_doc_rag.types import (
 from hardened_doc_rag.web import (
     _sanitize_redirect_path,
     create_app,
+    create_app_from_env,
     get_active_runtime,
+    make_db_pool,
     serialize_query_event,
     set_active_runtime,
 )
@@ -828,3 +833,49 @@ class TestCliHelpers:
         result = runner.invoke(cli_app, ["ingest", str(tmp_path / "nope.pdf")])
         assert result.exit_code == 1
         assert "Path does not exist" in result.output
+
+
+class TestDeploymentRuntimeReadiness:
+    def test_app_settings_secure_cookies_default_and_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SECURE_COOKIES", raising=False)
+        default_cfg = AppSettings(_env_file=None)  # type: ignore[call-arg]
+        assert default_cfg.secure_cookies is False
+
+        monkeypatch.setenv("SECURE_COOKIES", "true")
+        env_cfg = AppSettings(_env_file=None)  # type: ignore[call-arg]
+        assert env_cfg.secure_cookies is True
+
+    async def test_create_app_from_env_honors_secure_cookies(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MAGIC_TOKEN", TEST_MAGIC_TOKEN)
+        monkeypatch.setenv("SESSION_SECRET", TEST_HMAC_SECRET)
+        monkeypatch.setenv("SECURE_COOKIES", "true")
+
+        app = create_app_from_env(mount_ui=False)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", follow_redirects=False
+        ) as client:
+            resp = await client.get(f"/?token={TEST_MAGIC_TOKEN}")
+            assert resp.status_code == 303
+            set_cookie = resp.headers.get("set-cookie", "")
+            assert f"{COOKIE_NAME}=" in set_cookie
+            assert "Secure" in set_cookie
+
+    def test_make_db_pool_configures_neon_and_server_settings(self) -> None:
+        conninfo = "postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"
+
+        server_pool = make_db_pool(conninfo, max_size=8, server=True)
+        assert server_pool.kwargs == {"prepare_threshold": None}
+        assert server_pool.min_size == 0
+        assert server_pool.max_size == 8
+        assert server_pool.max_idle == 240.0
+        assert server_pool._check is AsyncConnectionPool.check_connection
+
+        cli_pool = make_db_pool(conninfo, max_size=12, server=False)
+        assert cli_pool.kwargs == {"prepare_threshold": None}
+        assert cli_pool.max_size == 12
+        assert cli_pool._check is None

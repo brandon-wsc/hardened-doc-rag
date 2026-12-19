@@ -10,7 +10,6 @@ from typing import Annotated, Any
 
 import typer
 import uvicorn
-from psycopg_pool import AsyncConnectionPool
 
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
@@ -39,7 +38,7 @@ from hardened_doc_rag.providers import (
 )
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
-from hardened_doc_rag.web import create_app_from_env
+from hardened_doc_rag.web import create_app_from_env, make_db_pool
 
 __all__ = ["app", "load_pdf_sources", "main", "parse_profile_list", "parse_unidoc_dataset_spec"]
 
@@ -91,11 +90,7 @@ async def _run_ingest(
     resolved_cache_dir = parse_cache_dir or (
         pathlib.Path(settings.parse_cache_dir) if settings.parse_cache_dir else None
     )
-    async with AsyncConnectionPool(
-        conninfo=settings.database_url,
-        open=False,
-        max_size=8,
-    ) as pool:
+    async with make_db_pool(settings.database_url, max_size=8, server=False) as pool:
         corpus = Corpus(
             pool,
             provider,
@@ -232,10 +227,10 @@ async def _run_eval(
     )
     judge_provider = make_judge_provider(settings) if use_judge else None
     judge = ModelProviderAnswerJudge(judge_provider) if judge_provider is not None else None
-    async with AsyncConnectionPool(
-        conninfo=settings.database_url,
-        open=False,
+    async with make_db_pool(
+        settings.database_url,
         max_size=max(8, concurrency * 2),
+        server=False,
     ) as pool:
         engines: dict[ProfileName, QueryEngine] = {}
         schema_ready = False
