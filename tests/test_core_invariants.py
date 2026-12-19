@@ -636,6 +636,11 @@ class TestGenerationContractsAndConfig:
         settings = AppSettings(_env_file=None)  # type: ignore[call-arg]
         assert settings.vlm_model == "qwen/qwen4-35b-a3b"
 
+    def test_default_settings_match_domain_policy(self) -> None:
+        settings = AppSettings.model_construct()
+        assert settings.relevance_thresholds == RelevanceThresholds()
+        assert settings.generation_policy == GenerationPolicy()
+
 
 class _FakeEmbedProvider:
     @property
