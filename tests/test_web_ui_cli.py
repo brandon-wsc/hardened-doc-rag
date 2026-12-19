@@ -962,6 +962,26 @@ class TestCliHelpers:
             "error": "boom",
         }
 
+    def test_cli_ingest_clears_stale_manifest_when_discovery_fails(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        manifest = tmp_path / "failures.jsonl"
+        manifest.write_text('{"doc_id": "stale"}\n', encoding="utf-8")
+
+        result = CliRunner().invoke(
+            cli_app,
+            [
+                "ingest",
+                str(tmp_path / "missing.pdf"),
+                "--failures-output",
+                str(manifest),
+            ],
+        )
+
+        assert result.exit_code == 1
+        assert "Error:" in result.output
+        assert not manifest.exists()
+
     def test_cli_ingest_surfaces_provider_error_in_fail_fast(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

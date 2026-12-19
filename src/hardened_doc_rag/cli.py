@@ -271,14 +271,14 @@ def ingest(
     ] = None,
 ) -> None:
     """Parse, quarantine, chunk, dedup, embed, and index PDFs into PostgreSQL."""
+    if failures_output is not None:
+        failures_output.unlink(missing_ok=True)
+
     try:
         pdf_paths = discover_pdf_paths(path, recursive=recursive)
     except (FileNotFoundError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-
-    if failures_output is not None:
-        failures_output.unlink(missing_ok=True)
 
     try:
         summary = asyncio.run(

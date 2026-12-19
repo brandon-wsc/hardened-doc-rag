@@ -7,7 +7,7 @@
 - `hardened-rag serve --host 127.0.0.1 --port <free> --no-ui`: `/healthz`, `/api/me` auth, Magic Link 303 + session cookie, `POST /api/query` SSE (in-domain `retrieval`/`answer`, OOD `refused` with 0 generator calls)
 
 ## How to get to it (user POV)
-From the repo root with Postgres and `.env` configured, an operator runs `hardened-rag ingest report.pdf --domain finance --profile v3_hardened`, re-runs it (no-op), runs `hardened-rag eval --dataset cases.jsonl ...`, then runs `hardened-rag serve` and calls `GET /healthz`, `GET /api/me?token=<MAGIC_TOKEN>` (to get the `rag_demo_session` cookie), and `POST /api/query` with that cookie. Without Docling installed, add `--allow-fallback-parser` to use PyMuPDF+pdfplumber explicitly.
+From the repo root with Postgres and `.env` configured, an operator runs `hardened-rag ingest report.pdf --domain finance --profile v3_hardened`, re-runs it (no-op), runs `hardened-rag eval --dataset cases.jsonl ...`, then runs `hardened-rag serve` and calls `GET /healthz`, `GET /api/me?token=<MAGIC_TOKEN>` (to get the `rag_demo_session` cookie), and `POST /api/query` with that cookie. Without Docling installed, add `--allow-fallback-parser` to use PyMuPDF+pdfplumber explicitly; `verify_postgres.py` adds that flag only when Docling is absent.
 
 ## Driving it with verify_postgres.py
 ```bash
