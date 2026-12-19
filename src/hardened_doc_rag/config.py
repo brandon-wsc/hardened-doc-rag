@@ -44,7 +44,7 @@ class AppSettings(BaseSettings):
     # Optional VLM endpoint for chart/figure extraction on image-bearing pages
     vlm_api_key: str | None = Field(default=None)
     vlm_base_url: str | None = Field(default=None)
-    vlm_model: str | None = Field(default="nvidia/nemotron-3.5-super-vl:free")
+    vlm_model: str | None = Field(default="qwen/qwen4-35b-a3b")
     query_vlm_model: str | None = Field(default="qwen/qwen4-35b-a3b")
     pdf_source_dir: str | None = Field(default=None)
 
