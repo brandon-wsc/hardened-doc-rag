@@ -22,9 +22,11 @@ from hardened_doc_rag.access import (
     AccessGate,
     AccessPolicy,
     AuthRejected,
+    AuthThrottled,
     QuotaPermit,
     QuotaRejected,
     SessionGrant,
+    extract_credential_candidate,
 )
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus, select_adjacent_page_targets
@@ -1095,6 +1097,87 @@ class TestAccessGate:
         daily_cap = gate.authorize_turn(sid)
         assert isinstance(daily_cap, QuotaRejected)
         assert daily_cap.scope == "daily_budget"
+
+    def test_extract_credential_candidate_parses_urls_and_passwords(self) -> None:
+        assert extract_credential_candidate("  my-secret-pass  ") == ("my-secret-pass", False)
+        assert extract_credential_candidate(
+            "  https://demo.example.com/chat?foo=1&token=tok-123&bar=2  "
+        ) == ("tok-123", True)
+        assert extract_credential_candidate("/?token=tok-456") == ("tok-456", True)
+        assert extract_credential_candidate("   ") == ("", False)
+
+    def test_access_policy_rejects_short_access_password(self) -> None:
+        with pytest.raises(ValueError, match="access_password must be at least 8 characters"):
+            AccessPolicy(
+                magic_token="test-magic-token-0000",
+                hmac_secret="a" * 32,
+                access_password="short",
+            )
+
+    def test_login_credential_exchange_fallback_separate_password_and_throttling(self) -> None:
+        current = [datetime(2026, 12, 12, 12, 0, tzinfo=UTC)]
+        fallback_gate = AccessGate(
+            AccessPolicy(
+                magic_token="test-magic-token-0000",
+                hmac_secret="a" * 32,
+            ),
+            clock=lambda: current[0],
+        )
+        assert isinstance(
+            fallback_gate.exchange_login_credential("test-magic-token-0000", client_key="1.2.3.4"),
+            SessionGrant,
+        )
+
+        separate_gate = AccessGate(
+            AccessPolicy(
+                magic_token="test-magic-token-0000",
+                hmac_secret="a" * 32,
+                access_password="shared-pass-99",
+                login_max_failures=2,
+                login_failure_window_seconds=60,
+            ),
+            clock=lambda: current[0],
+        )
+        assert isinstance(
+            separate_gate.exchange_login_credential("shared-pass-99", client_key="10.0.0.1"),
+            SessionGrant,
+        )
+        assert isinstance(
+            separate_gate.exchange_login_credential(
+                "https://demo.example.com/chat?token=test-magic-token-0000",
+                client_key="10.0.0.1",
+            ),
+            SessionGrant,
+        )
+        assert isinstance(
+            separate_gate.exchange_login_credential(
+                "https://demo.example.com/chat?token=shared-pass-99",
+                client_key="10.0.0.2",
+            ),
+            AuthRejected,
+        )
+
+        # Clear failure counter after a valid login
+        assert isinstance(
+            separate_gate.exchange_login_credential("shared-pass-99", client_key="10.0.0.2"),
+            SessionGrant,
+        )
+        assert isinstance(
+            separate_gate.exchange_login_credential("wrong-pass", client_key="10.0.0.2"),
+            AuthRejected,
+        )
+        assert isinstance(
+            separate_gate.exchange_login_credential("wrong-pass-2", client_key="10.0.0.2"),
+            AuthRejected,
+        )
+
+        throttled = separate_gate.exchange_login_credential("shared-pass-99", client_key="10.0.0.2")
+        assert isinstance(throttled, AuthThrottled)
+        assert throttled.retry_after_seconds == 60
+
+        current[0] = current[0] + timedelta(seconds=61)
+        recovered = separate_gate.exchange_login_credential("shared-pass-99", client_key="10.0.0.2")
+        assert isinstance(recovered, SessionGrant)
 
 
 class _FakeDbCursor:

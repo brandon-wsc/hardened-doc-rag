@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from hardened_doc_rag.types import VECTOR_DIMENSIONS, GenerationPolicy, RelevanceThresholds
@@ -55,10 +55,22 @@ class AppSettings(BaseSettings):
 
     # Access control & demo rate limits
     magic_token: str = Field(default="")
+    access_password: str | None = Field(default=None)
     session_secret: str = Field(default="")
     per_session_limit: int = Field(default=15, ge=1)
     per_session_window_seconds: int = Field(default=600, ge=1)
     daily_global_budget: int = Field(default=150, ge=1)
+    login_max_failures: int = Field(default=5, ge=1)
+    login_failure_window_seconds: int = Field(default=300, ge=1)
+
+    @field_validator("access_password", mode="before")
+    @classmethod
+    def _blank_access_password_to_none(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     # Optional disk cache for extracted PDF Markdown pages (avoids re-running Docling)
     parse_cache_dir: str | None = Field(default=None)
