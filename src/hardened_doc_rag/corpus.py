@@ -15,7 +15,7 @@ import os
 import re
 import struct
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -832,7 +832,7 @@ def inspect_page(
     source: PdfSource,
     file_sha256: Sha256Hex,
     profile: ProfileConfig,
-    exact_seen: set[Sha256Hex],
+    exact_seen: Container[Sha256Hex],
     lsh_index: MinHashLSH | None = None,
 ) -> PageOutcome:
     """Deterministic page quality and deduplication gate.
@@ -1282,6 +1282,63 @@ _DEFAULT_THRESHOLDS = RelevanceThresholds()
 _DEFAULT_FILTER = SearchFilter()
 
 
+class _CompositeSeen:
+    """O(1) union membership check over domain SHA counts and in-flight document SHAs."""
+
+    __slots__ = ("_primary", "_secondary")
+
+    def __init__(
+        self,
+        primary: Container[Sha256Hex],
+        secondary: Container[Sha256Hex],
+    ) -> None:
+        self._primary = primary
+        self._secondary = secondary
+
+    def __contains__(self, item: Sha256Hex) -> bool:
+        return item in self._primary or item in self._secondary
+
+
+class _DomainDedupIndex:
+    """Per-domain exact-SHA and MinHash LSH index supporting O(pages_in_doc) eviction."""
+
+    __slots__ = ("doc_entries", "lsh", "sha_counts")
+
+    def __init__(self) -> None:
+        self.sha_counts: Counter[Sha256Hex] = Counter()
+        self.lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
+        self.doc_entries: dict[DocId, list[tuple[str, Sha256Hex, bool]]] = {}
+
+    def register(
+        self,
+        doc_id: DocId,
+        staging_key: str,
+        content_sha: Sha256Hex,
+        minhash_signature: bytes | None,
+    ) -> None:
+        self.sha_counts[content_sha] += 1
+        in_lsh = False
+        if minhash_signature:
+            if staging_key in self.lsh:
+                self.lsh.remove(staging_key)
+            self.lsh.insert(staging_key, deserialize_minhash(minhash_signature))
+            in_lsh = True
+        self.doc_entries.setdefault(doc_id, []).append((staging_key, content_sha, in_lsh))
+
+    def evict_document(self, doc_id: DocId) -> None:
+        entries = self.doc_entries.pop(doc_id, None)
+        if not entries:
+            return
+        for staging_key, content_sha, in_lsh in entries:
+            remaining = self.sha_counts.get(content_sha, 0) - 1
+            if remaining <= 0:
+                self.sha_counts.pop(content_sha, None)
+            else:
+                self.sha_counts[content_sha] = remaining
+            if in_lsh and staging_key in self.lsh:
+                self.lsh.remove(staging_key)
+
+
 class Corpus:
     """Single owner of doc_staging, document_chunks, ingestion invariants, and hybrid retrieval."""
 
@@ -1325,44 +1382,56 @@ class Corpus:
             self._visual_describer = visual_describer
         self._vlm_concurrency = max(1, vlm_concurrency)
         self._reranker = reranker
-        self._exact_seen_by_domain: dict[DomainId, set[Sha256Hex]] = {}
-        self._lsh_by_domain: dict[DomainId, MinHashLSH] = {}
+        self._dedup_by_domain: dict[DomainId, _DomainDedupIndex] = {}
 
     @property
     def profile(self) -> ProfileConfig:
         return self._profile
 
-    async def _hydrate_dedup_state(self, cur: Any) -> None:
+    async def _ensure_domain_dedup_hydrated(self, domain: DomainId) -> _DomainDedupIndex:
+        existing = self._dedup_by_domain.get(domain)
+        if existing is not None:
+            return existing
+        index = _DomainDedupIndex()
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT staging_id, doc_id, content_sha256, minhash_signature
+                FROM doc_staging
+                WHERE profile = %s AND domain = %s AND status = 'INDEXED'
+                """,
+                (self._profile.name.value, str(domain)),
+            )
+            rows = await cur.fetchall()
+        for staging_id, doc_id_raw, content_sha, mh_blob in rows:
+            index.register(
+                DocId(str(doc_id_raw)),
+                str(staging_id),
+                Sha256Hex(content_sha),
+                bytes(mh_blob) if mh_blob else None,
+            )
+        self._dedup_by_domain[domain] = index
+        return index
+
+    async def _get_dedup_state(
+        self, domain: DomainId
+    ) -> tuple[Container[Sha256Hex], set[Sha256Hex], MinHashLSH | None]:
+        doc_exact_seen: set[Sha256Hex] = set()
         if not self._profile.enable_dedup:
-            return
-        await cur.execute(
-            """
-            SELECT staging_id, domain, content_sha256, minhash_signature
-            FROM doc_staging
-            WHERE profile = %s AND status = 'INDEXED'
-            """,
-            (self._profile.name.value,),
+            return doc_exact_seen, doc_exact_seen, None
+        dedup_index = await self._ensure_domain_dedup_hydrated(domain)
+        return (
+            _CompositeSeen(dedup_index.sha_counts, doc_exact_seen),
+            doc_exact_seen,
+            dedup_index.lsh,
         )
-        rows = await cur.fetchall()
-        self._exact_seen_by_domain.clear()
-        self._lsh_by_domain.clear()
-        for staging_id, domain_raw, content_sha, mh_blob in rows:
-            domain = DomainId(str(domain_raw))
-            self._exact_seen_by_domain.setdefault(domain, set()).add(Sha256Hex(content_sha))
-            if mh_blob:
-                lsh = self._lsh_by_domain.get(domain)
-                if lsh is None:
-                    lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
-                    self._lsh_by_domain[domain] = lsh
-                lsh.insert(str(staging_id), deserialize_minhash(bytes(mh_blob)))
 
     async def ensure_ready(self) -> None:
-        """Apply DDL idempotently and hydrate exact-SHA + MinHash LSH state from doc_staging."""
+        """Apply schema DDL idempotently."""
         ddl = _SCHEMA_PATH.read_text(encoding="utf-8")
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(ddl)
             await conn.commit()
-            await self._hydrate_dedup_state(cur)
 
     async def ingest(
         self,
@@ -1443,8 +1512,7 @@ class Corpus:
         chunks_written = 0
         q_counts: Counter[QuarantineReason] = Counter()
         pending_pages: list[tuple[CleanedPage, list[VerifiedChunk]]] = []
-        batch_exact_seen: set[Sha256Hex] = set(self._exact_seen_by_domain.get(source.domain, ()))
-        domain_lsh = self._lsh_by_domain.get(source.domain) if self._profile.enable_dedup else None
+        exact_seen, doc_exact_seen, domain_lsh = await self._get_dedup_state(source.domain)
 
         for raw in raw_pages:
             if raw.page_number in terminal_pages:
@@ -1454,7 +1522,7 @@ class Corpus:
                 source=source,
                 file_sha256=file_sha,
                 profile=self._profile,
-                exact_seen=batch_exact_seen,
+                exact_seen=exact_seen,
                 lsh_index=domain_lsh,
             )
             if isinstance(outcome, QuarantinedPage):
@@ -1466,7 +1534,7 @@ class Corpus:
             if not chunks:
                 continue
             if self._profile.enable_dedup:
-                batch_exact_seen.add(outcome.content_sha256)
+                doc_exact_seen.add(outcome.content_sha256)
             pending_pages.append((outcome, chunks))
 
         if pending_pages:
@@ -1477,8 +1545,10 @@ class Corpus:
                 next_offset = offset + len(page_chunks)
                 page_vectors = all_vectors[offset:next_offset]
                 offset = next_offset
-                await self._persist_indexed_page(outcome, page_chunks, page_vectors)
-                self._register_dedup(outcome)
+                persisted_staging_id = await self._persist_indexed_page(
+                    outcome, page_chunks, page_vectors
+                )
+                self._register_dedup(outcome, persisted_staging_id)
                 indexed += 1
                 chunks_written += len(page_chunks)
 
@@ -1551,16 +1621,11 @@ class Corpus:
             overlap_tokens=self._profile.prose_overlap_tokens,
         )
 
-    def _register_dedup(self, page: CleanedPage) -> None:
+    def _register_dedup(self, page: CleanedPage, staging_id: StagingId) -> None:
         if not self._profile.enable_dedup:
             return
-        self._exact_seen_by_domain.setdefault(page.domain, set()).add(page.content_sha256)
-        if page.minhash_signature:
-            lsh = self._lsh_by_domain.get(page.domain)
-            if lsh is None:
-                lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
-                self._lsh_by_domain[page.domain] = lsh
-            lsh.insert(str(page.staging_id), deserialize_minhash(page.minhash_signature))
+        index = self._dedup_by_domain.setdefault(page.domain, _DomainDedupIndex())
+        index.register(page.doc_id, str(staging_id), page.content_sha256, page.minhash_signature)
 
     async def _prepare_document_staging(
         self,
@@ -1589,7 +1654,9 @@ class Corpus:
                     (self._profile.name.value, str(source.domain), str(source.doc_id)),
                 )
                 await conn.commit()
-                await self._hydrate_dedup_state(cur)
+                dedup_index = self._dedup_by_domain.get(source.domain)
+                if dedup_index is not None:
+                    dedup_index.evict_document(source.doc_id)
                 return set()
 
             return {int(row[0]) for row in rows if row[2] in ("INDEXED", "QUARANTINED")}
@@ -1633,7 +1700,7 @@ class Corpus:
         page: CleanedPage,
         chunks: Sequence[VerifiedChunk],
         vectors: Sequence[Sequence[float]],
-    ) -> None:
+    ) -> StagingId:
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
@@ -1667,7 +1734,7 @@ class Corpus:
                 ),
             )
             row = await cur.fetchone()
-            persisted_staging_id = row[0]
+            persisted_staging_id = StagingId(row[0])
 
             await cur.execute(
                 "DELETE FROM document_chunks WHERE staging_id = %s",
@@ -1696,6 +1763,7 @@ class Corpus:
                     ),
                 )
             await conn.commit()
+            return persisted_staging_id
 
     async def retrieve(
         self,

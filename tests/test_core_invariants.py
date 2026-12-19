@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -13,6 +16,7 @@ from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import (
     MINHASH_LSH_THRESHOLD,
     MINHASH_NUM_PERM,
+    Corpus,
     DiskCachedPdfExtractor,
     DiskCachedVisualDescriber,
     ExtractedRawPage,
@@ -29,17 +33,23 @@ from hardened_doc_rag.corpus import (
     has_image_placeholders,
     inspect_page,
     merge_visual_description,
+    serialize_minhash,
 )
 from hardened_doc_rag.types import (
     PROFILES,
+    VECTOR_DIMENSIONS,
+    ChatMessage,
     ChunkId,
     Citation,
     CitedAnswer,
     CleanedPage,
     DocId,
     DomainId,
+    EmbedPurpose,
+    GenerationOptions,
     GenerationPolicy,
     GroundedEvidence,
+    ModelStreamChunk,
     PdfSource,
     ProfileName,
     QuarantinedPage,
@@ -51,6 +61,7 @@ from hardened_doc_rag.types import (
     SearchFilter,
     Sha256Hex,
     StagingId,
+    Vector,
 )
 
 
@@ -613,6 +624,317 @@ class TestGenerationContractsAndConfig:
         assert policy.max_consecutive_whitespace == 300
         assert policy.retry_temperature == 0.35
         assert policy.retry_frequency_penalty == 0.4
+
+    def test_vlm_model_defaults_to_qwen4_35b_a3b(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("VLM_MODEL", raising=False)
+        settings = AppSettings(_env_file=None)  # type: ignore[call-arg]
+        assert settings.vlm_model == "qwen/qwen4-35b-a3b"
+
+
+class _FakeEmbedProvider:
+    @property
+    def dimensions(self) -> int:
+        return VECTOR_DIMENSIONS
+
+    async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+        _ = purpose
+        zero_vec: Vector = tuple(0.0 for _ in range(VECTOR_DIMENSIONS))
+        return [zero_vec for _ in texts]
+
+    async def stream_structured(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
+    ) -> AsyncIterator[ModelStreamChunk]:
+        _ = (messages, json_schema, options)
+        if False:
+            yield  # pragma: no cover
+
+
+class _InMemoryStagingCursor:
+    def __init__(self, pool: _InMemoryStagingPool) -> None:
+        self._pool = pool
+        self._rows: list[tuple[Any, ...]] = []
+
+    async def __aenter__(self) -> _InMemoryStagingCursor:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        _ = args
+
+    async def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
+        normalized = " ".join(sql.split())
+        self._pool.executed_sql.append((normalized, params))
+        self._rows = []
+
+        if "SELECT staging_id, doc_id, content_sha256, minhash_signature FROM doc_staging" in normalized:
+            assert params is not None
+            profile, domain = params
+            self._rows = [
+                (
+                    row["staging_id"],
+                    row["doc_id"],
+                    row["content_sha256"],
+                    row["minhash_signature"],
+                )
+                for row in self._pool.staging_rows.values()
+                if row["profile"] == profile
+                and row["domain"] == domain
+                and row["status"] == "INDEXED"
+            ]
+        elif "SELECT page_number, file_sha256, status FROM doc_staging" in normalized:
+            assert params is not None
+            profile, domain, doc_id = params
+            self._rows = [
+                (row["page_number"], row["file_sha256"], row["status"])
+                for row in self._pool.staging_rows.values()
+                if row["profile"] == profile
+                and row["domain"] == domain
+                and row["doc_id"] == doc_id
+            ]
+        elif normalized.startswith("DELETE FROM doc_staging"):
+            assert params is not None
+            profile, domain, doc_id = params
+            keys_to_delete = [
+                key
+                for key, row in self._pool.staging_rows.items()
+                if row["profile"] == profile
+                and row["domain"] == domain
+                and row["doc_id"] == doc_id
+            ]
+            for key in keys_to_delete:
+                del self._pool.staging_rows[key]
+        elif "INSERT INTO doc_staging" in normalized and "'INDEXED'" in normalized:
+            assert params is not None
+            (
+                staging_id,
+                doc_id,
+                page_number,
+                domain,
+                profile,
+                file_sha256,
+                content_sha256,
+                cleaned_markdown,
+                minhash_signature,
+            ) = params
+            key = (profile, domain, doc_id, page_number)
+            existing = self._pool.staging_rows.get(key)
+            persisted_id = existing["staging_id"] if existing is not None else staging_id
+            self._pool.staging_rows[key] = {
+                "staging_id": persisted_id,
+                "doc_id": doc_id,
+                "page_number": page_number,
+                "domain": domain,
+                "profile": profile,
+                "file_sha256": file_sha256,
+                "content_sha256": content_sha256,
+                "status": "INDEXED",
+                "cleaned_markdown": cleaned_markdown,
+                "minhash_signature": minhash_signature,
+            }
+            self._rows = [(persisted_id,)]
+        elif "INSERT INTO doc_staging" in normalized and "'QUARANTINED'" in normalized:
+            assert params is not None
+            (
+                staging_id,
+                doc_id,
+                page_number,
+                domain,
+                profile,
+                file_sha256,
+                content_sha256,
+                _reason,
+                _detail,
+            ) = params
+            key = (profile, domain, doc_id, page_number)
+            self._pool.staging_rows[key] = {
+                "staging_id": staging_id,
+                "doc_id": doc_id,
+                "page_number": page_number,
+                "domain": domain,
+                "profile": profile,
+                "file_sha256": file_sha256,
+                "content_sha256": content_sha256,
+                "status": "QUARANTINED",
+                "cleaned_markdown": None,
+                "minhash_signature": None,
+            }
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+    async def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+
+class _InMemoryStagingConnection:
+    def __init__(self, pool: _InMemoryStagingPool) -> None:
+        self._pool = pool
+
+    def cursor(self) -> _InMemoryStagingCursor:
+        return _InMemoryStagingCursor(self._pool)
+
+    async def commit(self) -> None:
+        return None
+
+
+class _InMemoryStagingPool:
+    def __init__(self) -> None:
+        self.staging_rows: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+        self.executed_sql: list[tuple[str, tuple[Any, ...] | None]] = []
+
+    @asynccontextmanager
+    async def connection(self) -> AsyncIterator[_InMemoryStagingConnection]:
+        yield _InMemoryStagingConnection(self)
+
+    def seed_indexed_page(
+        self,
+        *,
+        profile: ProfileName,
+        domain: str,
+        doc_id: str,
+        page_number: int,
+        markdown: str,
+    ) -> None:
+        normalized = markdown.strip()
+        self.staging_rows[(profile.value, domain, doc_id, page_number)] = {
+            "staging_id": StagingId(uuid4()),
+            "doc_id": doc_id,
+            "page_number": page_number,
+            "domain": domain,
+            "profile": profile.value,
+            "file_sha256": str(compute_sha256(f"{doc_id}-v1".encode())),
+            "content_sha256": str(compute_sha256(normalized.encode("utf-8"))),
+            "status": "INDEXED",
+            "cleaned_markdown": normalized,
+            "minhash_signature": serialize_minhash(build_minhash(normalized)),
+        }
+
+    def hydration_queries(self) -> list[tuple[str, tuple[Any, ...] | None]]:
+        return [
+            entry
+            for entry in self.executed_sql
+            if "SELECT" in entry[0]
+            and "FROM doc_staging" in entry[0]
+            and "status = 'INDEXED'" in entry[0]
+        ]
+
+
+class _MapPdfExtractor:
+    def __init__(self, pages_by_doc: dict[str, list[ExtractedRawPage]]) -> None:
+        self._pages_by_doc = pages_by_doc
+
+    async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+        return list(self._pages_by_doc[str(source.doc_id)])
+
+
+class TestLazyDomainDedupHydrationAndEviction:
+    async def test_ensure_ready_runs_ddl_only_without_querying_doc_staging(self) -> None:
+        pool = _InMemoryStagingPool()
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="finance",
+            doc_id="existing_doc",
+            page_number=1,
+            markdown="Consolidated revenue for fiscal year 2024 totaled fifty million dollars.",
+        )
+        corpus = Corpus(pool, _FakeEmbedProvider())
+
+        await corpus.ensure_ready()
+
+        assert len(pool.executed_sql) == 1
+        assert "CREATE TABLE" in pool.executed_sql[0][0]
+        assert not any(
+            "SELECT" in sql and "FROM doc_staging" in sql for sql, _ in pool.executed_sql
+        )
+
+    async def test_ingest_hydrates_target_domain_once_and_evicts_only_reingested_doc(self) -> None:
+        other_text = (
+            "Consolidated statements of cash flows for the fiscal year ended December 31, 2024. "
+            "Operating activities provided twenty four million dollars in net cash inflows."
+        )
+        doc_a_page_1 = (
+            "Quarterly segment breakdown of enterprise cloud subscriptions and renewals. "
+            "Annual recurring revenue expanded eighteen percent across North America."
+        )
+        doc_a_page_2_revised = (
+            "Revised guidance for capital expenditure allocations across data center regions. "
+            "Infrastructure investments focus on high density compute clusters."
+        )
+
+        pool = _InMemoryStagingPool()
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="finance",
+            doc_id="doc_other",
+            page_number=1,
+            markdown=other_text,
+        )
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="legal",
+            doc_id="doc_legal",
+            page_number=1,
+            markdown="Master services agreement indemnification clause and governing law terms.",
+        )
+
+        pages_by_doc: dict[str, list[ExtractedRawPage]] = {
+            "doc_a": [
+                ExtractedRawPage(page_number=1, markdown=doc_a_page_1, parser_used="docling"),
+                ExtractedRawPage(page_number=2, markdown=other_text, parser_used="docling"),
+            ]
+        }
+        corpus = Corpus(
+            pool,
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        source_v1 = PdfSource(
+            doc_id=DocId("doc_a"),
+            domain=DomainId("finance"),
+            raw_bytes=b"%PDF-1.4 doc-a-v1",
+        )
+
+        first = await corpus.ingest([source_v1])
+        assert first.documents[0].indexed_pages == 1
+        assert first.documents[0].quarantined_pages == 1
+        assert first.documents[0].quarantine_breakdown == {QuarantineReason.EXACT_DUPLICATE: 1}
+        assert len(pool.hydration_queries()) == 1
+        assert pool.hydration_queries()[0][1] == (ProfileName.V3_HARDENED.value, "finance")
+
+        pages_by_doc["doc_a"] = [
+            ExtractedRawPage(page_number=1, markdown=doc_a_page_1, parser_used="docling"),
+            ExtractedRawPage(page_number=2, markdown=other_text, parser_used="docling"),
+            ExtractedRawPage(
+                page_number=3,
+                markdown=other_text + " Note 1.",
+                parser_used="docling",
+            ),
+        ]
+        forced = await corpus.ingest([source_v1], force_reingest=True)
+        assert forced.documents[0].indexed_pages == 1
+        assert forced.documents[0].quarantined_pages == 2
+        assert forced.documents[0].quarantine_breakdown == {
+            QuarantineReason.EXACT_DUPLICATE: 1,
+            QuarantineReason.NEAR_DUPLICATE: 1,
+        }
+        assert len(pool.hydration_queries()) == 1
+
+        pages_by_doc["doc_a"] = [
+            ExtractedRawPage(page_number=1, markdown=doc_a_page_1, parser_used="docling"),
+            ExtractedRawPage(page_number=2, markdown=doc_a_page_2_revised, parser_used="docling"),
+        ]
+        source_v2 = PdfSource(
+            doc_id=DocId("doc_a"),
+            domain=DomainId("finance"),
+            raw_bytes=b"%PDF-1.4 doc-a-v2",
+        )
+        revised = await corpus.ingest([source_v2])
+        assert revised.documents[0].indexed_pages == 2
+        assert revised.documents[0].quarantined_pages == 0
+        assert len(pool.hydration_queries()) == 1
 
 
 class TestDynamicRetrievalSqlBuilders:
