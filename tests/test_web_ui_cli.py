@@ -16,6 +16,7 @@ from psycopg_pool import AsyncConnectionPool
 from starlette.websockets import WebSocketDisconnect
 from typer.testing import CliRunner
 
+from hardened_doc_rag import cli as cli_module
 from hardened_doc_rag.access import COOKIE_NAME, AccessGate, AccessPolicy
 from hardened_doc_rag.chainlit_ui import (
     ALL_DOMAINS_PROFILE,
@@ -33,7 +34,7 @@ from hardened_doc_rag.chainlit_ui import (
 from hardened_doc_rag.cli import app as cli_app
 from hardened_doc_rag.cli import load_pdf_sources
 from hardened_doc_rag.config import AppSettings
-from hardened_doc_rag.corpus import Corpus
+from hardened_doc_rag.corpus import Corpus, ParserUnavailableError
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
     PROFILES,
@@ -833,6 +834,64 @@ class TestCliHelpers:
         result = runner.invoke(cli_app, ["ingest", str(tmp_path / "nope.pdf")])
         assert result.exit_code == 1
         assert "Path does not exist" in result.output
+
+    def test_cli_ingest_surfaces_parser_breakdown_fallback_flag_and_errors(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdf_path = tmp_path / "sample.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 sample")
+        captured: dict[str, Any] = {}
+
+        async def _fake_run_ingest(
+            sources: list[Any],
+            *,
+            profile: ProfileName,
+            force: bool,
+            parse_cache_dir: pathlib.Path | None,
+            enable_vlm: bool,
+            allow_fallback_parser: bool = False,
+            settings: AppSettings,
+        ) -> dict[str, Any]:
+            _ = (sources, profile, force, parse_cache_dir, enable_vlm, settings)
+            captured["allow_fallback_parser"] = allow_fallback_parser
+            return {
+                "profile": profile.value,
+                "total_documents": 1,
+                "total_indexed_pages": 2,
+                "total_quarantined_pages": 0,
+                "parser_breakdown": {"pymupdf_pdfplumber": 2},
+                "documents": [
+                    {
+                        "doc_id": "sample",
+                        "indexed_pages": 2,
+                        "quarantined_pages": 0,
+                        "skipped_idempotent": False,
+                        "quarantine_breakdown": {},
+                        "parser_breakdown": {"pymupdf_pdfplumber": 2},
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(cli_module, "_run_ingest", _fake_run_ingest)
+        runner = CliRunner()
+        result = runner.invoke(
+            cli_app,
+            ["ingest", str(pdf_path), "--allow-fallback-parser"],
+        )
+        assert result.exit_code == 0
+        assert captured["allow_fallback_parser"] is True
+        assert "PyMuPDF+pdfplumber fallback" in result.output
+        assert '"parser_breakdown"' in result.output
+        assert '"pymupdf_pdfplumber": 2' in result.output
+
+        async def _failing_run_ingest(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            raise ParserUnavailableError("Docling is not installed.")
+
+        monkeypatch.setattr(cli_module, "_run_ingest", _failing_run_ingest)
+        failed = runner.invoke(cli_app, ["ingest", str(pdf_path)])
+        assert failed.exit_code == 1
+        assert "Docling is not installed." in failed.output
 
 
 class TestDeploymentRuntimeReadiness:

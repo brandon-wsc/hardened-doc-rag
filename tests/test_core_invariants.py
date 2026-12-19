@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,6 +21,8 @@ from hardened_doc_rag.corpus import (
     DiskCachedPdfExtractor,
     DiskCachedVisualDescriber,
     ExtractedRawPage,
+    ParserUnavailableError,
+    _DoclingWithFallbackExtractor,
     build_dense_retrieval_sql,
     build_hybrid_retrieval_sql,
     build_lexical_tsquery,
@@ -986,3 +989,173 @@ class TestDynamicRetrievalSqlBuilders:
         assert "doc_id = %s" in sql
         assert "has_table = %s" not in sql
         assert sql.count("%s") == len(params)
+
+
+class TestDoclingExtractorAndParseCacheHardening:
+    async def test_missing_docling_raises_parser_unavailable_and_corpus_propagates(self) -> None:
+        def _missing_docling_factory() -> Any:
+            raise ModuleNotFoundError("No module named 'docling'")
+
+        extractor = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            converter_factory=_missing_docling_factory,
+        )
+        source = _sample_source()
+
+        with pytest.raises(ParserUnavailableError, match="uv sync --frozen --extra docling"):
+            await extractor.extract_pages(source)
+
+        pool = _InMemoryStagingPool()
+        corpus = Corpus(pool, _FakeEmbedProvider(), extractor=extractor)
+        with pytest.raises(ParserUnavailableError):
+            await corpus.ingest([source])
+        assert pool.staging_rows == {}
+
+    async def test_docling_converter_instance_is_reused_across_documents(self) -> None:
+        factory_calls = 0
+        convert_calls = 0
+
+        class _FakeDoc:
+            def __init__(self, label: str) -> None:
+                self.pages = {1: object(), 2: object()}
+                self._label = label
+
+            def export_to_markdown(self, *, page_no: int) -> str:
+                return f"# {self._label} page {page_no} with sufficient financial prose content."
+
+        class _FakeResult:
+            def __init__(self, label: str) -> None:
+                self.document = _FakeDoc(label)
+
+        class _FakeConverter:
+            def convert(self, stream: Any) -> _FakeResult:
+                nonlocal convert_calls
+                _ = stream
+                convert_calls += 1
+                return _FakeResult(f"doc-{convert_calls}")
+
+        def _factory() -> _FakeConverter:
+            nonlocal factory_calls
+            factory_calls += 1
+            return _FakeConverter()
+
+        extractor = _DoclingWithFallbackExtractor(allow_fallback=False, converter_factory=_factory)
+        src_a = PdfSource(doc_id=DocId("doc_a"), domain=DomainId("finance"), raw_bytes=b"%PDF-a")
+        src_b = PdfSource(doc_id=DocId("doc_b"), domain=DomainId("finance"), raw_bytes=b"%PDF-b")
+
+        pages_a = await extractor.extract_pages(src_a)
+        pages_b = await extractor.extract_pages(src_b)
+
+        assert factory_calls == 1
+        assert convert_calls == 2
+        assert [p.parser_used for p in pages_a] == ["docling", "docling"]
+        assert [p.parser_used for p in pages_b] == ["docling", "docling"]
+
+    async def test_disk_cache_skips_writing_fallback_and_ignores_poisoned_entries(
+        self, tmp_path: Path
+    ) -> None:
+        cache_dir = tmp_path / "parse_cache"
+        source = _sample_source()
+        file_sha = compute_sha256(source.raw_bytes)
+        cache_file = cache_dir / f"{file_sha}.json"
+
+        fallback_calls = 0
+
+        class _FallbackExtractor:
+            async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+                nonlocal fallback_calls
+                _ = source
+                fallback_calls += 1
+                return [
+                    ExtractedRawPage(
+                        page_number=1,
+                        markdown="Fallback extracted financial text exceeding forty characters.",
+                        parser_used="pymupdf_pdfplumber",
+                    )
+                ]
+
+        cached_fallback = DiskCachedPdfExtractor(
+            cache_dir, inner=_FallbackExtractor(), allow_fallback=True
+        )
+        await cached_fallback.extract_pages(source)
+        await cached_fallback.extract_pages(source)
+        assert fallback_calls == 2
+        assert not cache_file.exists()
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "doc_id": str(source.doc_id),
+                    "file_sha256": str(file_sha),
+                    "pages": [
+                        {
+                            "page_number": 1,
+                            "markdown": "Poisoned fallback cache content.",
+                            "parser_used": "pymupdf_pdfplumber",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        docling_calls = 0
+
+        class _CanonicalDoclingExtractor:
+            async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+                nonlocal docling_calls
+                _ = source
+                docling_calls += 1
+                return [
+                    ExtractedRawPage(
+                        page_number=1,
+                        markdown="# Canonical Docling Output",
+                        parser_used="docling",
+                    )
+                ]
+
+        strict_cache = DiskCachedPdfExtractor(
+            cache_dir, inner=_CanonicalDoclingExtractor(), allow_fallback=False
+        )
+        first = await strict_cache.extract_pages(source)
+        second = await strict_cache.extract_pages(source)
+        assert docling_calls == 1
+        assert first == second
+        assert first[0].parser_used == "docling"
+        assert first[0].markdown == "# Canonical Docling Output"
+
+    async def test_ingest_report_populates_parser_breakdown(self) -> None:
+        pool = _InMemoryStagingPool()
+        pages_by_doc: dict[str, list[ExtractedRawPage]] = {
+            "doc_1": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+                    parser_used="docling",
+                ),
+                ExtractedRawPage(
+                    page_number=2,
+                    markdown="Balance sheet overview covering cash equivalents and short-term debt.",
+                    parser_used="docling+vlm",
+                ),
+            ],
+            "doc_2": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Cash flow summary describing capital expenditures and free cash flow.",
+                    parser_used="docling",
+                ),
+            ],
+        }
+        corpus = Corpus(pool, _FakeEmbedProvider(), extractor=_MapPdfExtractor(pages_by_doc))
+        sources = [
+            PdfSource(doc_id=DocId("doc_1"), domain=DomainId("finance"), raw_bytes=b"%PDF-1"),
+            PdfSource(doc_id=DocId("doc_2"), domain=DomainId("finance"), raw_bytes=b"%PDF-2"),
+        ]
+
+        report = await corpus.ingest(sources)
+        assert report.documents[0].parser_breakdown == {"docling": 1, "docling+vlm": 1}
+        assert report.documents[1].parser_breakdown == {"docling": 1}
+        assert report.parser_breakdown == {"docling": 2, "docling+vlm": 1}

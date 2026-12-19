@@ -12,7 +12,7 @@ import typer
 import uvicorn
 
 from hardened_doc_rag.config import AppSettings
-from hardened_doc_rag.corpus import Corpus
+from hardened_doc_rag.corpus import Corpus, ParserUnavailableError
 from hardened_doc_rag.eval_harness import (
     UNIDOC_DOMAINS,
     BenchmarkComparison,
@@ -83,6 +83,7 @@ async def _run_ingest(
     force: bool,
     parse_cache_dir: pathlib.Path | None,
     enable_vlm: bool,
+    allow_fallback_parser: bool = False,
     settings: AppSettings,
 ) -> dict[str, Any]:
     provider = make_provider(settings)
@@ -97,6 +98,7 @@ async def _run_ingest(
             profile=PROFILES[profile],
             thresholds=settings.relevance_thresholds,
             parse_cache_dir=resolved_cache_dir,
+            allow_fallback_parser=allow_fallback_parser,
             visual_describer=visual_describer,
         )
         await corpus.ensure_ready()
@@ -107,6 +109,7 @@ async def _run_ingest(
         "total_documents": len(report.documents),
         "total_indexed_pages": report.total_indexed_pages,
         "total_quarantined_pages": report.total_quarantined_pages,
+        "parser_breakdown": report.parser_breakdown,
         "documents": [
             {
                 "doc_id": str(doc.doc_id),
@@ -116,6 +119,7 @@ async def _run_ingest(
                 "quarantine_breakdown": {
                     reason.value: count for reason, count in doc.quarantine_breakdown.items()
                 },
+                "parser_breakdown": doc.parser_breakdown,
             }
             for doc in report.documents
         ],
@@ -146,6 +150,13 @@ def ingest(
             help="Use configured VLM_MODEL to describe chart/figure pages (V3_HARDENED only).",
         ),
     ] = True,
+    allow_fallback_parser: Annotated[
+        bool,
+        typer.Option(
+            "--allow-fallback-parser",
+            help="Allow falling back to PyMuPDF+pdfplumber when Docling is unavailable or fails.",
+        ),
+    ] = False,
 ) -> None:
     """Parse, quarantine, chunk, dedup, embed, and index PDFs into PostgreSQL."""
     try:
@@ -154,16 +165,34 @@ def ingest(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    summary = asyncio.run(
-        _run_ingest(
-            sources,
-            profile=profile,
-            force=force,
-            parse_cache_dir=parse_cache_dir,
-            enable_vlm=vlm,
-            settings=AppSettings(),
+    try:
+        summary = asyncio.run(
+            _run_ingest(
+                sources,
+                profile=profile,
+                force=force,
+                parse_cache_dir=parse_cache_dir,
+                enable_vlm=vlm,
+                allow_fallback_parser=allow_fallback_parser,
+                settings=AppSettings(),
+            )
         )
+    except (ParserUnavailableError, RuntimeError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    parser_breakdown: dict[str, int] = summary.get("parser_breakdown", {})
+    fallback_pages = sum(
+        count
+        for parser, count in parser_breakdown.items()
+        if parser.startswith("pymupdf_pdfplumber")
     )
+    if fallback_pages > 0:
+        typer.echo(
+            f"Warning: {fallback_pages} page(s) were parsed with the PyMuPDF+pdfplumber fallback "
+            "instead of Docling (not written to parse cache).",
+            err=True,
+        )
     typer.echo(json.dumps(summary, indent=2))
 
 

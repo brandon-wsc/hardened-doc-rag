@@ -11,12 +11,13 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import struct
 from collections import Counter
 from collections.abc import Callable, Container, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -63,6 +64,7 @@ __all__ = [
     "HeadingBlock",
     "IngestReport",
     "MarkdownBlock",
+    "ParserUnavailableError",
     "ProseBlock",
     "QuarantineRecord",
     "TableBlock",
@@ -113,6 +115,11 @@ _LEXICAL_STOPWORDS = frozenset(
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
 _HNSW_ITERATIVE_SCAN_SQL = "SET LOCAL hnsw.iterative_scan = relaxed_order"
+logger = logging.getLogger(__name__)
+
+
+class ParserUnavailableError(RuntimeError):
+    """Raised when Docling is required for PDF extraction but is not installed."""
 
 
 def _build_filter_where(profile: ProfileName, filters: SearchFilter) -> tuple[str, list[Any]]:
@@ -322,6 +329,7 @@ class DocumentIngestStatus:
     quarantined_pages: int
     chunks_written: int
     quarantine_breakdown: dict[QuarantineReason, int]
+    parser_breakdown: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +344,13 @@ class IngestReport:
     @property
     def total_quarantined_pages(self) -> int:
         return sum(d.quarantined_pages for d in self.documents)
+
+    @property
+    def parser_breakdown(self) -> dict[str, int]:
+        counts: Counter[str] = Counter()
+        for doc in self.documents:
+            counts.update(doc.parser_breakdown)
+        return dict(counts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1073,20 +1088,71 @@ def _table_rows_to_markdown(rows: list[list[str | None]]) -> str:
 
 
 class _DoclingWithFallbackExtractor:
-    """Layout-aware PDF extractor: tries Docling if installed, falls back to PyMuPDF+pdfplumber."""
+    """Layout-aware PDF extractor: uses Docling by default, optional PyMuPDF+pdfplumber fallback."""
+
+    def __init__(
+        self,
+        *,
+        allow_fallback: bool = False,
+        converter_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self._allow_fallback = allow_fallback
+        self._converter_factory = converter_factory
+        self._converter: Any | None = None
+
+    def _get_docling_converter(self) -> Any:
+        if self._converter is None:
+            if self._converter_factory is not None:
+                self._converter = self._converter_factory()
+            else:
+                from docling.document_converter import (  # type: ignore[import-not-found]
+                    DocumentConverter,
+                )
+
+                self._converter = DocumentConverter()
+        return self._converter
+
+    def _build_docling_stream(self, source: PdfSource) -> Any:
+        name = source.source_name or f"{source.doc_id}.pdf"
+        raw_stream = io.BytesIO(source.raw_bytes)
+        try:
+            from docling.datamodel.base_models import (  # type: ignore[import-not-found]
+                DocumentStream,
+            )
+        except ImportError:
+            if self._converter_factory is None:
+                raise
+            return raw_stream
+        return DocumentStream(name=name, stream=raw_stream)
 
     async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
         try:
-            return self._extract_with_docling(source)
-        except Exception:
-            return self._extract_with_pymupdf_pdfplumber(source)
+            return await asyncio.to_thread(self._extract_with_docling, source)
+        except ImportError as exc:
+            if not self._allow_fallback:
+                raise ParserUnavailableError(
+                    "Docling is not installed. Install it via `uv sync --frozen --extra docling` "
+                    "or pass --allow-fallback-parser to use PyMuPDF+pdfplumber."
+                ) from exc
+            logger.warning(
+                "Docling is not installed; falling back to PyMuPDF+pdfplumber for %s",
+                source.doc_id,
+            )
+            return await asyncio.to_thread(self._extract_with_pymupdf_pdfplumber, source)
+        except Exception as exc:
+            if not self._allow_fallback:
+                raise
+            logger.warning(
+                "Docling failed for %s (%s); falling back to PyMuPDF+pdfplumber",
+                source.doc_id,
+                exc,
+            )
+            return await asyncio.to_thread(self._extract_with_pymupdf_pdfplumber, source)
 
     def _extract_with_docling(self, source: PdfSource) -> list[ExtractedRawPage]:
-        from docling.datamodel.base_models import DocumentStream  # type: ignore[import-not-found]
-        from docling.document_converter import DocumentConverter  # type: ignore[import-not-found]
-
-        stream = DocumentStream(name=source.source_name or f"{source.doc_id}.pdf", stream=io.BytesIO(source.raw_bytes))
-        result = DocumentConverter().convert(stream)
+        converter = self._get_docling_converter()
+        stream = self._build_docling_stream(source)
+        result = converter.convert(stream)
         doc = result.document
         pages: list[ExtractedRawPage] = []
         for page_no in sorted(doc.pages.keys()):
@@ -1097,11 +1163,11 @@ class _DoclingWithFallbackExtractor:
         return pages
 
     def _extract_with_pymupdf_pdfplumber(self, source: PdfSource) -> list[ExtractedRawPage]:
-        import fitz  # pymupdf
         import pdfplumber
+        import pymupdf
 
         pages: list[ExtractedRawPage] = []
-        with fitz.open(stream=source.raw_bytes, filetype="pdf") as fitz_doc, pdfplumber.open(
+        with pymupdf.open(stream=source.raw_bytes, filetype="pdf") as fitz_doc, pdfplumber.open(
             io.BytesIO(source.raw_bytes)
         ) as plumber_doc:
             for idx in range(len(fitz_doc)):
@@ -1123,6 +1189,10 @@ class _DoclingWithFallbackExtractor:
         return pages
 
 
+def _is_canonical_docling_pages(pages: Sequence[ExtractedRawPage]) -> bool:
+    return bool(pages) and all(p.parser_used == "docling" for p in pages)
+
+
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     """Atomically persist a JSON payload to disk via temp file + rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1142,9 +1212,16 @@ class DiskCachedPdfExtractor:
         self,
         cache_dir: Path,
         inner: PdfExtractor | None = None,
+        *,
+        allow_fallback: bool = False,
     ) -> None:
         self._cache_dir = cache_dir
-        self._inner: PdfExtractor = inner or _DoclingWithFallbackExtractor()
+        self._allow_fallback = allow_fallback
+        self._inner: PdfExtractor = (
+            inner
+            if inner is not None
+            else _DoclingWithFallbackExtractor(allow_fallback=allow_fallback)
+        )
 
     def _cache_path(self, file_sha256: Sha256Hex) -> Path:
         return self._cache_dir / f"{file_sha256}.json"
@@ -1157,7 +1234,7 @@ class DiskCachedPdfExtractor:
             raw_pages = payload.get("pages") if isinstance(payload, dict) else None
             if not isinstance(raw_pages, list) or not raw_pages:
                 return None
-            return [
+            pages = [
                 ExtractedRawPage(
                     page_number=int(item["page_number"]),
                     markdown=str(item["markdown"]),
@@ -1167,6 +1244,9 @@ class DiskCachedPdfExtractor:
             ]
         except (OSError, KeyError, TypeError, ValueError):
             return None
+        if not self._allow_fallback and not _is_canonical_docling_pages(pages):
+            return None
+        return pages
 
     def _write_cached(
         self,
@@ -1198,7 +1278,8 @@ class DiskCachedPdfExtractor:
         if cached is not None:
             return cached
         pages = await self._inner.extract_pages(source)
-        self._write_cached(cache_path, doc_id=source.doc_id, file_sha256=file_sha, pages=pages)
+        if _is_canonical_docling_pages(pages):
+            self._write_cached(cache_path, doc_id=source.doc_id, file_sha256=file_sha, pages=pages)
         return pages
 
 
@@ -1351,6 +1432,7 @@ class Corpus:
         profile: ProfileConfig = PROFILES[ProfileName.V3_HARDENED],
         extractor: PdfExtractor | None = None,
         parse_cache_dir: Path | None = None,
+        allow_fallback_parser: bool = False,
         visual_describer: PageVisualDescriber | None = None,
         vlm_concurrency: int = 3,
         reranker: ChunkReranker | None = None,
@@ -1367,9 +1449,11 @@ class Corpus:
         if extractor is not None:
             self._extractor = extractor
         elif parse_cache_dir is not None:
-            self._extractor = DiskCachedPdfExtractor(parse_cache_dir)
+            self._extractor = DiskCachedPdfExtractor(
+                parse_cache_dir, allow_fallback=allow_fallback_parser
+            )
         else:
-            self._extractor = _DoclingWithFallbackExtractor()
+            self._extractor = _DoclingWithFallbackExtractor(allow_fallback=allow_fallback_parser)
         if (
             visual_describer is not None
             and parse_cache_dir is not None
@@ -1472,6 +1556,8 @@ class Corpus:
 
         try:
             raw_pages = await self._extractor.extract_pages(source)
+        except ParserUnavailableError:
+            raise
         except Exception as exc:
             q_page = _make_quarantined(
                 staging_id=StagingId(uuid4()),
@@ -1507,6 +1593,7 @@ class Corpus:
         raw_pages = await self._enrich_image_pages(
             source, raw_pages, skip_pages=terminal_pages
         )
+        parser_counts = dict(Counter(p.parser_used for p in raw_pages))
 
         indexed = 0
         chunks_written = 0
@@ -1538,19 +1625,7 @@ class Corpus:
             pending_pages.append((outcome, chunks))
 
         if pending_pages:
-            all_texts = [c.content for _, page_chunks in pending_pages for c in page_chunks]
-            all_vectors = await self._provider.embed(all_texts, purpose="document")
-            offset = 0
-            for outcome, page_chunks in pending_pages:
-                next_offset = offset + len(page_chunks)
-                page_vectors = all_vectors[offset:next_offset]
-                offset = next_offset
-                persisted_staging_id = await self._persist_indexed_page(
-                    outcome, page_chunks, page_vectors
-                )
-                self._register_dedup(outcome, persisted_staging_id)
-                indexed += 1
-                chunks_written += len(page_chunks)
+            indexed, chunks_written = await self._embed_and_persist_pages(pending_pages)
 
         return DocumentIngestStatus(
             doc_id=source.doc_id,
@@ -1560,7 +1635,29 @@ class Corpus:
             quarantined_pages=sum(q_counts.values()),
             chunks_written=chunks_written,
             quarantine_breakdown=dict(q_counts),
+            parser_breakdown=parser_counts,
         )
+
+    async def _embed_and_persist_pages(
+        self,
+        pending_pages: Sequence[tuple[CleanedPage, list[VerifiedChunk]]],
+    ) -> tuple[int, int]:
+        all_texts = [c.content for _, page_chunks in pending_pages for c in page_chunks]
+        all_vectors = await self._provider.embed(all_texts, purpose="document")
+        indexed = 0
+        chunks_written = 0
+        offset = 0
+        for outcome, page_chunks in pending_pages:
+            next_offset = offset + len(page_chunks)
+            page_vectors = all_vectors[offset:next_offset]
+            offset = next_offset
+            persisted_staging_id = await self._persist_indexed_page(
+                outcome, page_chunks, page_vectors
+            )
+            self._register_dedup(outcome, persisted_staging_id)
+            indexed += 1
+            chunks_written += len(page_chunks)
+        return indexed, chunks_written
 
     async def _enrich_image_pages(
         self,
