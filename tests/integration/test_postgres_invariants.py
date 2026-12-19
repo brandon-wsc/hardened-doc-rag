@@ -35,6 +35,7 @@ from hardened_doc_rag.types import (
     QuarantineReason,
     QueryRequest,
     RefusedOutcome,
+    RefusedRetrieval,
     SearchFilter,
     Vector,
 )
@@ -363,3 +364,70 @@ async def test_same_doc_id_and_identical_bytes_ingest_independently_across_domai
     assert dup_report.documents[0].indexed_pages == 0
     assert dup_report.documents[0].quarantined_pages == 1
     assert dup_report.documents[0].quarantine_breakdown == {QuarantineReason.EXACT_DUPLICATE: 1}
+
+
+async def test_halfvec_hnsw_index_and_dynamic_filtered_retrieval_paths(
+    pg_pool: AsyncConnectionPool[Any],
+) -> None:
+    """Schema ensures a halfvec(1536) HNSW index and supports dense, hybrid, table, and empty-lexical queries."""
+    provider = _DeterministicProvider()
+    table_md = (
+        "## Segment Margin\n\n"
+        "| Segment | Operating Margin |\n"
+        "| --- | --- |\n"
+        "| Cloud | 31.4% |"
+    )
+    pages = {"integ_hnsw": [ExtractedRawPage(page_number=1, markdown=table_md, parser_used="docling")]}
+    source = PdfSource(doc_id=DocId("integ_hnsw"), domain=DomainId("finance"), raw_bytes=b"%PDF-hnsw-v1")
+
+    v3_corpus = Corpus(
+        pg_pool,
+        provider,
+        profile=PROFILES[ProfileName.V3_HARDENED],
+        extractor=_StaticExtractor(pages),
+    )
+    await v3_corpus.ensure_ready()
+    await v3_corpus.ingest([source], force_reingest=True)
+
+    async with pg_pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT indexdef
+            FROM pg_indexes
+            WHERE schemaname = current_schema()
+              AND tablename = 'document_chunks'
+              AND indexname = 'idx_chunks_embedding_hnsw'
+            """
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        assert "halfvec(1536)" in str(row[0])
+        assert "halfvec_cosine_ops" in str(row[0])
+
+    hybrid_table = await v3_corpus.retrieve(
+        "What was Cloud operating margin?",
+        filters=SearchFilter(domain=DomainId("finance"), doc_id=DocId("integ_hnsw"), has_table=True),
+    )
+    assert isinstance(hybrid_table, GroundedEvidence)
+    assert hybrid_table.chunks[0].doc_id == DocId("integ_hnsw")
+    assert hybrid_table.chunks[0].has_table is True
+
+    empty_lexical = await v3_corpus.retrieve(
+        "???",
+        filters=SearchFilter(domain=DomainId("finance"), doc_id=DocId("integ_hnsw")),
+    )
+    assert isinstance(empty_lexical, (GroundedEvidence, RefusedRetrieval))
+
+    v1_corpus = Corpus(
+        pg_pool,
+        provider,
+        profile=PROFILES[ProfileName.V1_NAIVE],
+        extractor=_StaticExtractor(pages),
+    )
+    await v1_corpus.ingest([source], force_reingest=True)
+    dense_only = await v1_corpus.retrieve(
+        "What was Cloud operating margin?",
+        filters=SearchFilter(domain=DomainId("finance"), doc_id=DocId("integ_hnsw")),
+    )
+    assert isinstance(dense_only, GroundedEvidence)
+    assert dense_only.chunks[0].doc_id == DocId("integ_hnsw")
