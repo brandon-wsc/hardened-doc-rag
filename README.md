@@ -17,10 +17,10 @@ Fault-tolerant PDF RAG system evaluated against `Salesforce/UniDoc-Bench`. It ru
 docker compose up -d postgres
 ```
 
-2. Install Python dependencies including the Chainlit UI extra:
+2. Install Python dependencies including the Chainlit UI extra and Docling for local PDF ingestion:
 
 ```bash
-uv sync --frozen --extra ui
+uv sync --frozen --extra ui --extra docling
 ```
 
 3. Copy `.env.example` to `.env` and fill in `OPENAI_API_KEY`, `MAGIC_TOKEN`, `SESSION_SECRET`, and `CHAINLIT_AUTH_SECRET`:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -815,6 +816,8 @@ async def _prove_cli_flow(
             "v3_hardened",
             "--no-vlm",
         ]
+        if importlib.util.find_spec("docling") is None:
+            ingest_args.append("--allow-fallback-parser")
         ingest_rc, ingest_out, ingest_err = await _run_cli(ingest_args, env=env)
         _require(
             ingest_rc == 0,

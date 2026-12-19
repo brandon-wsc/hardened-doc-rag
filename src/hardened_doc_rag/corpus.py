@@ -11,12 +11,14 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import struct
+import time
 from collections import Counter
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence, Sized
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -63,6 +65,8 @@ __all__ = [
     "HeadingBlock",
     "IngestReport",
     "MarkdownBlock",
+    "ParserUnavailableError",
+    "PdfReadFailure",
     "ProseBlock",
     "QuarantineRecord",
     "TableBlock",
@@ -113,6 +117,11 @@ _LEXICAL_STOPWORDS = frozenset(
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
 _HNSW_ITERATIVE_SCAN_SQL = "SET LOCAL hnsw.iterative_scan = relaxed_order"
+logger = logging.getLogger(__name__)
+
+
+class ParserUnavailableError(RuntimeError):
+    """Raised when Docling is required for PDF extraction but is not installed."""
 
 
 def _build_filter_where(profile: ProfileName, filters: SearchFilter) -> tuple[str, list[Any]]:
@@ -316,12 +325,72 @@ ORDER BY page_number ASC, chunk_index ASC;
 @dataclass(frozen=True, slots=True)
 class DocumentIngestStatus:
     doc_id: DocId
-    file_sha256: Sha256Hex
+    file_sha256: Sha256Hex | None
     skipped_idempotent: bool
     indexed_pages: int
     quarantined_pages: int
     chunks_written: int
     quarantine_breakdown: dict[QuarantineReason, int]
+    parser_breakdown: dict[str, int] = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PdfReadFailure:
+    doc_id: DocId
+    cause: OSError
+
+
+def _format_exception(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _next_source(
+    iterator: Iterator[PdfSource | PdfReadFailure],
+) -> PdfSource | PdfReadFailure | None:
+    return next(iterator, None)
+
+
+def _failed_document_status(doc_id: DocId, *, error: str) -> DocumentIngestStatus:
+    return DocumentIngestStatus(
+        doc_id=doc_id,
+        file_sha256=None,
+        skipped_idempotent=False,
+        indexed_pages=0,
+        quarantined_pages=0,
+        chunks_written=0,
+        quarantine_breakdown={},
+        error=error,
+    )
+
+
+@dataclass(slots=True)
+class _DocumentIngestProgress:
+    file_sha256: Sha256Hex
+    indexed_pages: int = 0
+    chunks_written: int = 0
+    quarantine_counts: Counter[QuarantineReason] = field(default_factory=Counter)
+    parser_breakdown: dict[str, int] = field(default_factory=dict)
+
+    def failed_status(self, doc_id: DocId, error: str) -> DocumentIngestStatus:
+        return DocumentIngestStatus(
+            doc_id=doc_id,
+            file_sha256=self.file_sha256,
+            skipped_idempotent=False,
+            indexed_pages=self.indexed_pages,
+            quarantined_pages=sum(self.quarantine_counts.values()),
+            chunks_written=self.chunks_written,
+            quarantine_breakdown=dict(self.quarantine_counts),
+            parser_breakdown=dict(self.parser_breakdown),
+            error=error,
+        )
+
+
+class _DocumentIngestFailed(Exception):
+    def __init__(self, cause: Exception, status: DocumentIngestStatus) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.status = status
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +405,17 @@ class IngestReport:
     @property
     def total_quarantined_pages(self) -> int:
         return sum(d.quarantined_pages for d in self.documents)
+
+    @property
+    def failed_documents(self) -> int:
+        return sum(1 for d in self.documents if d.error is not None)
+
+    @property
+    def parser_breakdown(self) -> dict[str, int]:
+        counts: Counter[str] = Counter()
+        for doc in self.documents:
+            counts.update(doc.parser_breakdown)
+        return dict(counts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -832,7 +912,7 @@ def inspect_page(
     source: PdfSource,
     file_sha256: Sha256Hex,
     profile: ProfileConfig,
-    exact_seen: set[Sha256Hex],
+    exact_seen: Container[Sha256Hex],
     lsh_index: MinHashLSH | None = None,
 ) -> PageOutcome:
     """Deterministic page quality and deduplication gate.
@@ -1073,20 +1153,66 @@ def _table_rows_to_markdown(rows: list[list[str | None]]) -> str:
 
 
 class _DoclingWithFallbackExtractor:
-    """Layout-aware PDF extractor: tries Docling if installed, falls back to PyMuPDF+pdfplumber."""
+    """Layout-aware PDF extractor: uses Docling by default, optional PyMuPDF+pdfplumber fallback."""
+
+    def __init__(
+        self,
+        *,
+        allow_fallback: bool = False,
+        converter_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self._allow_fallback = allow_fallback
+        self._converter_factory = converter_factory
+        self._converter: Any | None = None
+
+    def _get_docling_converter(self) -> Any:
+        if self._converter is None:
+            try:
+                if self._converter_factory is not None:
+                    self._converter = self._converter_factory()
+                else:
+                    from docling.document_converter import (  # type: ignore[import-not-found]
+                        DocumentConverter,
+                    )
+
+                    self._converter = DocumentConverter()
+            except ImportError as exc:
+                raise ParserUnavailableError(
+                    "Docling is not installed. Install it via `uv sync --frozen --extra docling` "
+                    "or pass --allow-fallback-parser to use PyMuPDF+pdfplumber."
+                ) from exc
+        return self._converter
+
+    def _build_docling_stream(self, source: PdfSource) -> Any:
+        name = source.source_name or f"{source.doc_id}.pdf"
+        raw_stream = io.BytesIO(source.raw_bytes)
+        try:
+            from docling.datamodel.base_models import (  # type: ignore[import-not-found]
+                DocumentStream,
+            )
+        except ImportError:
+            if self._converter_factory is None:
+                raise
+            return raw_stream
+        return DocumentStream(name=name, stream=raw_stream)
 
     async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
         try:
-            return self._extract_with_docling(source)
-        except Exception:
-            return self._extract_with_pymupdf_pdfplumber(source)
+            return await asyncio.to_thread(self._extract_with_docling, source)
+        except Exception as exc:
+            if not self._allow_fallback:
+                raise
+            logger.warning(
+                "Docling failed for %s (%s); falling back to PyMuPDF+pdfplumber",
+                source.doc_id,
+                exc,
+            )
+            return await asyncio.to_thread(self._extract_with_pymupdf_pdfplumber, source)
 
     def _extract_with_docling(self, source: PdfSource) -> list[ExtractedRawPage]:
-        from docling.datamodel.base_models import DocumentStream  # type: ignore[import-not-found]
-        from docling.document_converter import DocumentConverter  # type: ignore[import-not-found]
-
-        stream = DocumentStream(name=source.source_name or f"{source.doc_id}.pdf", stream=io.BytesIO(source.raw_bytes))
-        result = DocumentConverter().convert(stream)
+        converter = self._get_docling_converter()
+        stream = self._build_docling_stream(source)
+        result = converter.convert(stream)
         doc = result.document
         pages: list[ExtractedRawPage] = []
         for page_no in sorted(doc.pages.keys()):
@@ -1097,11 +1223,11 @@ class _DoclingWithFallbackExtractor:
         return pages
 
     def _extract_with_pymupdf_pdfplumber(self, source: PdfSource) -> list[ExtractedRawPage]:
-        import fitz  # pymupdf
         import pdfplumber
+        import pymupdf
 
         pages: list[ExtractedRawPage] = []
-        with fitz.open(stream=source.raw_bytes, filetype="pdf") as fitz_doc, pdfplumber.open(
+        with pymupdf.open(stream=source.raw_bytes, filetype="pdf") as fitz_doc, pdfplumber.open(
             io.BytesIO(source.raw_bytes)
         ) as plumber_doc:
             for idx in range(len(fitz_doc)):
@@ -1123,6 +1249,10 @@ class _DoclingWithFallbackExtractor:
         return pages
 
 
+def _is_canonical_docling_pages(pages: Sequence[ExtractedRawPage]) -> bool:
+    return bool(pages) and all(p.parser_used == "docling" for p in pages)
+
+
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     """Atomically persist a JSON payload to disk via temp file + rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1142,9 +1272,16 @@ class DiskCachedPdfExtractor:
         self,
         cache_dir: Path,
         inner: PdfExtractor | None = None,
+        *,
+        allow_fallback: bool = False,
     ) -> None:
         self._cache_dir = cache_dir
-        self._inner: PdfExtractor = inner or _DoclingWithFallbackExtractor()
+        self._allow_fallback = allow_fallback
+        self._inner: PdfExtractor = (
+            inner
+            if inner is not None
+            else _DoclingWithFallbackExtractor(allow_fallback=allow_fallback)
+        )
 
     def _cache_path(self, file_sha256: Sha256Hex) -> Path:
         return self._cache_dir / f"{file_sha256}.json"
@@ -1157,7 +1294,7 @@ class DiskCachedPdfExtractor:
             raw_pages = payload.get("pages") if isinstance(payload, dict) else None
             if not isinstance(raw_pages, list) or not raw_pages:
                 return None
-            return [
+            pages = [
                 ExtractedRawPage(
                     page_number=int(item["page_number"]),
                     markdown=str(item["markdown"]),
@@ -1167,6 +1304,9 @@ class DiskCachedPdfExtractor:
             ]
         except (OSError, KeyError, TypeError, ValueError):
             return None
+        if not self._allow_fallback and not _is_canonical_docling_pages(pages):
+            return None
+        return pages
 
     def _write_cached(
         self,
@@ -1198,7 +1338,8 @@ class DiskCachedPdfExtractor:
         if cached is not None:
             return cached
         pages = await self._inner.extract_pages(source)
-        self._write_cached(cache_path, doc_id=source.doc_id, file_sha256=file_sha, pages=pages)
+        if _is_canonical_docling_pages(pages):
+            self._write_cached(cache_path, doc_id=source.doc_id, file_sha256=file_sha, pages=pages)
         return pages
 
 
@@ -1282,6 +1423,104 @@ _DEFAULT_THRESHOLDS = RelevanceThresholds()
 _DEFAULT_FILTER = SearchFilter()
 
 
+class _CompositeSeen:
+    """O(1) union membership check over domain SHA counts and in-flight document SHAs."""
+
+    __slots__ = ("_primary", "_secondary")
+
+    def __init__(
+        self,
+        primary: Container[Sha256Hex],
+        secondary: Container[Sha256Hex],
+    ) -> None:
+        self._primary = primary
+        self._secondary = secondary
+
+    def __contains__(self, item: Sha256Hex) -> bool:
+        return item in self._primary or item in self._secondary
+
+
+class _DomainDedupIndex:
+    """Per-domain exact-SHA and MinHash LSH index supporting O(pages_in_doc) eviction."""
+
+    __slots__ = ("doc_entries", "lsh", "sha_counts")
+
+    def __init__(self) -> None:
+        self.sha_counts: Counter[Sha256Hex] = Counter()
+        self.lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
+        self.doc_entries: dict[DocId, list[tuple[str, Sha256Hex, bool]]] = {}
+
+    def register(
+        self,
+        doc_id: DocId,
+        staging_key: str,
+        content_sha: Sha256Hex,
+        minhash_signature: bytes | None,
+    ) -> None:
+        self.sha_counts[content_sha] += 1
+        in_lsh = False
+        if minhash_signature:
+            if staging_key in self.lsh:
+                self.lsh.remove(staging_key)
+            self.lsh.insert(staging_key, deserialize_minhash(minhash_signature))
+            in_lsh = True
+        self.doc_entries.setdefault(doc_id, []).append((staging_key, content_sha, in_lsh))
+
+    def evict_document(self, doc_id: DocId) -> None:
+        entries = self.doc_entries.pop(doc_id, None)
+        if not entries:
+            return
+        for staging_key, content_sha, in_lsh in entries:
+            remaining = self.sha_counts.get(content_sha, 0) - 1
+            if remaining <= 0:
+                self.sha_counts.pop(content_sha, None)
+            else:
+                self.sha_counts[content_sha] = remaining
+            if in_lsh and staging_key in self.lsh:
+                self.lsh.remove(staging_key)
+
+
+def _format_duration(seconds: float) -> str:
+    total_sec = max(0, int(round(seconds)))
+    hours, rem = divmod(total_sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def _format_ingest_progress(
+    *,
+    done: int,
+    total: int | None,
+    status: DocumentIngestStatus,
+    indexed_total: int,
+    quarantined_total: int,
+    skipped_total: int,
+    failed_total: int,
+    elapsed_seconds: float,
+) -> str:
+    counter = f"[{done}/{total}]" if total is not None else f"[{done}]"
+    if status.error is not None:
+        doc_state = f"failed ({status.error})"
+    elif status.skipped_idempotent:
+        doc_state = "skipped"
+    else:
+        doc_state = f"indexed={status.indexed_pages} quarantined={status.quarantined_pages}"
+    eta_part = ""
+    if total is not None and done > 0:
+        eta_seconds = (elapsed_seconds / done) * max(0, total - done)
+        eta_part = f" eta={_format_duration(eta_seconds)}"
+    return (
+        f"{counter} {status.doc_id} {doc_state} | "
+        f"totals: indexed={indexed_total} quarantined={quarantined_total} "
+        f"skipped={skipped_total} failed={failed_total} | "
+        f"elapsed={_format_duration(elapsed_seconds)}{eta_part}"
+    )
+
+
 class Corpus:
     """Single owner of doc_staging, document_chunks, ingestion invariants, and hybrid retrieval."""
 
@@ -1294,6 +1533,7 @@ class Corpus:
         profile: ProfileConfig = PROFILES[ProfileName.V3_HARDENED],
         extractor: PdfExtractor | None = None,
         parse_cache_dir: Path | None = None,
+        allow_fallback_parser: bool = False,
         visual_describer: PageVisualDescriber | None = None,
         vlm_concurrency: int = 3,
         reranker: ChunkReranker | None = None,
@@ -1310,9 +1550,11 @@ class Corpus:
         if extractor is not None:
             self._extractor = extractor
         elif parse_cache_dir is not None:
-            self._extractor = DiskCachedPdfExtractor(parse_cache_dir)
+            self._extractor = DiskCachedPdfExtractor(
+                parse_cache_dir, allow_fallback=allow_fallback_parser
+            )
         else:
-            self._extractor = _DoclingWithFallbackExtractor()
+            self._extractor = _DoclingWithFallbackExtractor(allow_fallback=allow_fallback_parser)
         if (
             visual_describer is not None
             and parse_cache_dir is not None
@@ -1325,60 +1567,142 @@ class Corpus:
             self._visual_describer = visual_describer
         self._vlm_concurrency = max(1, vlm_concurrency)
         self._reranker = reranker
-        self._exact_seen_by_domain: dict[DomainId, set[Sha256Hex]] = {}
-        self._lsh_by_domain: dict[DomainId, MinHashLSH] = {}
+        self._dedup_by_domain: dict[DomainId, _DomainDedupIndex] = {}
 
     @property
     def profile(self) -> ProfileConfig:
         return self._profile
 
-    async def _hydrate_dedup_state(self, cur: Any) -> None:
+    async def _ensure_domain_dedup_hydrated(self, domain: DomainId) -> _DomainDedupIndex:
+        existing = self._dedup_by_domain.get(domain)
+        if existing is not None:
+            return existing
+        index = _DomainDedupIndex()
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT staging_id, doc_id, content_sha256, minhash_signature
+                FROM doc_staging
+                WHERE profile = %s AND domain = %s AND status = 'INDEXED'
+                """,
+                (self._profile.name.value, str(domain)),
+            )
+            rows = await cur.fetchall()
+        for staging_id, doc_id_raw, content_sha, mh_blob in rows:
+            index.register(
+                DocId(str(doc_id_raw)),
+                str(staging_id),
+                Sha256Hex(content_sha),
+                bytes(mh_blob) if mh_blob else None,
+            )
+        self._dedup_by_domain[domain] = index
+        return index
+
+    async def _get_dedup_state(
+        self, domain: DomainId
+    ) -> tuple[Container[Sha256Hex], set[Sha256Hex], MinHashLSH | None]:
+        doc_exact_seen: set[Sha256Hex] = set()
         if not self._profile.enable_dedup:
-            return
-        await cur.execute(
-            """
-            SELECT staging_id, domain, content_sha256, minhash_signature
-            FROM doc_staging
-            WHERE profile = %s AND status = 'INDEXED'
-            """,
-            (self._profile.name.value,),
+            return doc_exact_seen, doc_exact_seen, None
+        dedup_index = await self._ensure_domain_dedup_hydrated(domain)
+        return (
+            _CompositeSeen(dedup_index.sha_counts, doc_exact_seen),
+            doc_exact_seen,
+            dedup_index.lsh,
         )
-        rows = await cur.fetchall()
-        self._exact_seen_by_domain.clear()
-        self._lsh_by_domain.clear()
-        for staging_id, domain_raw, content_sha, mh_blob in rows:
-            domain = DomainId(str(domain_raw))
-            self._exact_seen_by_domain.setdefault(domain, set()).add(Sha256Hex(content_sha))
-            if mh_blob:
-                lsh = self._lsh_by_domain.get(domain)
-                if lsh is None:
-                    lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
-                    self._lsh_by_domain[domain] = lsh
-                lsh.insert(str(staging_id), deserialize_minhash(bytes(mh_blob)))
 
     async def ensure_ready(self) -> None:
-        """Apply DDL idempotently and hydrate exact-SHA + MinHash LSH state from doc_staging."""
+        """Apply schema DDL idempotently."""
         ddl = _SCHEMA_PATH.read_text(encoding="utf-8")
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(ddl)
             await conn.commit()
-            await self._hydrate_dedup_state(cur)
 
     async def ingest(
         self,
-        sources: Sequence[PdfSource],
+        sources: Iterable[PdfSource | PdfReadFailure],
         *,
         force_reingest: bool = False,
+        continue_on_error: bool = False,
         on_progress: Callable[[str], None] | None = None,
+        total_documents: int | None = None,
     ) -> IngestReport:
         """Parse, validate, quarantine, deduplicate, table-chunk, embed, and index PDFs."""
+        resolved_total = (
+            total_documents
+            if total_documents is not None
+            else (len(sources) if isinstance(sources, Sized) else None)
+        )
         statuses: list[DocumentIngestStatus] = []
-        for source in sources:
-            if on_progress:
-                on_progress(f"Ingesting {source.doc_id} ({self._profile.name.value})")
-            status = await self._ingest_single(source, force_reingest=force_reingest)
+        indexed_total = 0
+        quarantined_total = 0
+        skipped_total = 0
+        failed_total = 0
+        started_at = time.monotonic()
+
+        iterator = iter(sources)
+        done = 0
+        while True:
+            source = await asyncio.to_thread(_next_source, iterator)
+            if source is None:
+                break
+            done += 1
+            status = await self._ingest_source_status(
+                source,
+                force_reingest=force_reingest,
+                continue_on_error=continue_on_error,
+            )
             statuses.append(status)
+            indexed_total += status.indexed_pages
+            quarantined_total += status.quarantined_pages
+            if status.skipped_idempotent:
+                skipped_total += 1
+            if status.error is not None:
+                failed_total += 1
+            if on_progress is not None:
+                on_progress(
+                    _format_ingest_progress(
+                        done=done,
+                        total=resolved_total,
+                        status=status,
+                        indexed_total=indexed_total,
+                        quarantined_total=quarantined_total,
+                        skipped_total=skipped_total,
+                        failed_total=failed_total,
+                        elapsed_seconds=time.monotonic() - started_at,
+                    )
+                )
         return IngestReport(profile=self._profile.name, documents=tuple(statuses))
+
+    async def _ingest_source_status(
+        self,
+        source: PdfSource | PdfReadFailure,
+        *,
+        force_reingest: bool,
+        continue_on_error: bool,
+    ) -> DocumentIngestStatus:
+        if isinstance(source, PdfReadFailure):
+            if not continue_on_error:
+                raise source.cause
+            return _failed_document_status(
+                source.doc_id,
+                error=_format_exception(source.cause),
+            )
+        try:
+            return await self._ingest_single(source, force_reingest=force_reingest)
+        except ParserUnavailableError:
+            raise
+        except _DocumentIngestFailed as failure:
+            if not continue_on_error:
+                raise failure.cause from None
+            return failure.status
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            return _failed_document_status(
+                source.doc_id,
+                error=_format_exception(exc),
+            )
 
     async def _ingest_single(
         self,
@@ -1387,7 +1711,31 @@ class Corpus:
         force_reingest: bool,
     ) -> DocumentIngestStatus:
         file_sha = compute_sha256(source.raw_bytes)
-        terminal_pages = await self._prepare_document_staging(
+        progress = _DocumentIngestProgress(file_sha256=file_sha)
+        try:
+            return await self._ingest_document(
+                source,
+                file_sha=file_sha,
+                force_reingest=force_reingest,
+                progress=progress,
+            )
+        except ParserUnavailableError:
+            raise
+        except Exception as exc:
+            raise _DocumentIngestFailed(
+                exc,
+                progress.failed_status(source.doc_id, _format_exception(exc)),
+            ) from exc
+
+    async def _ingest_document(
+        self,
+        source: PdfSource,
+        *,
+        file_sha: Sha256Hex,
+        force_reingest: bool,
+        progress: _DocumentIngestProgress,
+    ) -> DocumentIngestStatus:
+        terminal_pages, needs_staging_reset = await self._read_document_staging(
             source, file_sha=file_sha, force_reingest=force_reingest
         )
         if 0 in terminal_pages and not force_reingest:
@@ -1403,26 +1751,18 @@ class Corpus:
 
         try:
             raw_pages = await self._extractor.extract_pages(source)
+        except ParserUnavailableError:
+            raise
         except Exception as exc:
-            q_page = _make_quarantined(
-                staging_id=StagingId(uuid4()),
-                source=source,
-                page_number=0,
-                file_sha256=file_sha,
-                content_sha256=file_sha,
-                reason=QuarantineReason.UNPARSEABLE_CONTAINER,
-                detail=f"PDF container parse failed: {exc}",
+            return await self._record_extraction_failure(
+                source,
+                file_sha=file_sha,
+                exc=exc,
+                reset_staging=needs_staging_reset,
             )
-            await self._persist_quarantine(q_page)
-            return DocumentIngestStatus(
-                doc_id=source.doc_id,
-                file_sha256=file_sha,
-                skipped_idempotent=False,
-                indexed_pages=0,
-                quarantined_pages=1,
-                chunks_written=0,
-                quarantine_breakdown={QuarantineReason.UNPARSEABLE_CONTAINER: 1},
-            )
+
+        if needs_staging_reset:
+            await self._reset_document_staging(source)
 
         if terminal_pages and len(terminal_pages) >= len(raw_pages) and not force_reingest:
             return DocumentIngestStatus(
@@ -1438,13 +1778,11 @@ class Corpus:
         raw_pages = await self._enrich_image_pages(
             source, raw_pages, skip_pages=terminal_pages
         )
+        parser_counts = dict(Counter(p.parser_used for p in raw_pages))
+        progress.parser_breakdown = parser_counts
 
-        indexed = 0
-        chunks_written = 0
-        q_counts: Counter[QuarantineReason] = Counter()
         pending_pages: list[tuple[CleanedPage, list[VerifiedChunk]]] = []
-        batch_exact_seen: set[Sha256Hex] = set(self._exact_seen_by_domain.get(source.domain, ()))
-        domain_lsh = self._lsh_by_domain.get(source.domain) if self._profile.enable_dedup else None
+        exact_seen, doc_exact_seen, domain_lsh = await self._get_dedup_state(source.domain)
 
         for raw in raw_pages:
             if raw.page_number in terminal_pages:
@@ -1454,43 +1792,54 @@ class Corpus:
                 source=source,
                 file_sha256=file_sha,
                 profile=self._profile,
-                exact_seen=batch_exact_seen,
+                exact_seen=exact_seen,
                 lsh_index=domain_lsh,
             )
             if isinstance(outcome, QuarantinedPage):
                 await self._persist_quarantine(outcome)
-                q_counts[outcome.reason] += 1
+                progress.quarantine_counts[outcome.reason] += 1
                 continue
 
             chunks = self._chunk_page(outcome)
             if not chunks:
                 continue
             if self._profile.enable_dedup:
-                batch_exact_seen.add(outcome.content_sha256)
+                doc_exact_seen.add(outcome.content_sha256)
             pending_pages.append((outcome, chunks))
 
         if pending_pages:
-            all_texts = [c.content for _, page_chunks in pending_pages for c in page_chunks]
-            all_vectors = await self._provider.embed(all_texts, purpose="document")
-            offset = 0
-            for outcome, page_chunks in pending_pages:
-                next_offset = offset + len(page_chunks)
-                page_vectors = all_vectors[offset:next_offset]
-                offset = next_offset
-                await self._persist_indexed_page(outcome, page_chunks, page_vectors)
-                self._register_dedup(outcome)
-                indexed += 1
-                chunks_written += len(page_chunks)
+            await self._embed_and_persist_pages(pending_pages, progress=progress)
 
         return DocumentIngestStatus(
             doc_id=source.doc_id,
             file_sha256=file_sha,
             skipped_idempotent=False,
-            indexed_pages=indexed,
-            quarantined_pages=sum(q_counts.values()),
-            chunks_written=chunks_written,
-            quarantine_breakdown=dict(q_counts),
+            indexed_pages=progress.indexed_pages,
+            quarantined_pages=sum(progress.quarantine_counts.values()),
+            chunks_written=progress.chunks_written,
+            quarantine_breakdown=dict(progress.quarantine_counts),
+            parser_breakdown=parser_counts,
         )
+
+    async def _embed_and_persist_pages(
+        self,
+        pending_pages: Sequence[tuple[CleanedPage, list[VerifiedChunk]]],
+        *,
+        progress: _DocumentIngestProgress,
+    ) -> None:
+        all_texts = [c.content for _, page_chunks in pending_pages for c in page_chunks]
+        all_vectors = await self._provider.embed(all_texts, purpose="document")
+        offset = 0
+        for outcome, page_chunks in pending_pages:
+            next_offset = offset + len(page_chunks)
+            page_vectors = all_vectors[offset:next_offset]
+            offset = next_offset
+            persisted_staging_id = await self._persist_indexed_page(
+                outcome, page_chunks, page_vectors
+            )
+            progress.indexed_pages += 1
+            progress.chunks_written += len(page_chunks)
+            self._register_dedup(outcome, persisted_staging_id)
 
     async def _enrich_image_pages(
         self,
@@ -1551,24 +1900,52 @@ class Corpus:
             overlap_tokens=self._profile.prose_overlap_tokens,
         )
 
-    def _register_dedup(self, page: CleanedPage) -> None:
+    def _register_dedup(self, page: CleanedPage, staging_id: StagingId) -> None:
         if not self._profile.enable_dedup:
             return
-        self._exact_seen_by_domain.setdefault(page.domain, set()).add(page.content_sha256)
-        if page.minhash_signature:
-            lsh = self._lsh_by_domain.get(page.domain)
-            if lsh is None:
-                lsh = MinHashLSH(threshold=MINHASH_LSH_THRESHOLD, num_perm=MINHASH_NUM_PERM)
-                self._lsh_by_domain[page.domain] = lsh
-            lsh.insert(str(page.staging_id), deserialize_minhash(page.minhash_signature))
+        index = self._dedup_by_domain.get(page.domain)
+        if index is None:
+            index = _DomainDedupIndex()
+            self._dedup_by_domain[page.domain] = index
+        index.register(page.doc_id, str(staging_id), page.content_sha256, page.minhash_signature)
 
-    async def _prepare_document_staging(
+    async def _record_extraction_failure(
+        self,
+        source: PdfSource,
+        *,
+        file_sha: Sha256Hex,
+        exc: Exception,
+        reset_staging: bool,
+    ) -> DocumentIngestStatus:
+        if reset_staging:
+            await self._reset_document_staging(source)
+        q_page = _make_quarantined(
+            staging_id=StagingId(uuid4()),
+            source=source,
+            page_number=0,
+            file_sha256=file_sha,
+            content_sha256=file_sha,
+            reason=QuarantineReason.UNPARSEABLE_CONTAINER,
+            detail=f"PDF container parse failed: {exc}",
+        )
+        await self._persist_quarantine(q_page)
+        return DocumentIngestStatus(
+            doc_id=source.doc_id,
+            file_sha256=file_sha,
+            skipped_idempotent=False,
+            indexed_pages=0,
+            quarantined_pages=1,
+            chunks_written=0,
+            quarantine_breakdown={QuarantineReason.UNPARSEABLE_CONTAINER: 1},
+        )
+
+    async def _read_document_staging(
         self,
         source: PdfSource,
         *,
         file_sha: Sha256Hex,
         force_reingest: bool,
-    ) -> set[int]:
+    ) -> tuple[set[int], bool]:
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
@@ -1580,19 +1957,27 @@ class Corpus:
             )
             rows = await cur.fetchall()
             if not rows:
-                return set()
+                return set(), False
 
             existing_shas = {row[1] for row in rows}
             if force_reingest or existing_shas != {str(file_sha)}:
-                await cur.execute(
-                    "DELETE FROM doc_staging WHERE profile = %s AND domain = %s AND doc_id = %s",
-                    (self._profile.name.value, str(source.domain), str(source.doc_id)),
-                )
-                await conn.commit()
-                await self._hydrate_dedup_state(cur)
-                return set()
+                return set(), True
 
-            return {int(row[0]) for row in rows if row[2] in ("INDEXED", "QUARANTINED")}
+            return (
+                {int(row[0]) for row in rows if row[2] in ("INDEXED", "QUARANTINED")},
+                False,
+            )
+
+    async def _reset_document_staging(self, source: PdfSource) -> None:
+        async with self._pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM doc_staging WHERE profile = %s AND domain = %s AND doc_id = %s",
+                (self._profile.name.value, str(source.domain), str(source.doc_id)),
+            )
+            await conn.commit()
+        dedup_index = self._dedup_by_domain.get(source.domain)
+        if dedup_index is not None:
+            dedup_index.evict_document(source.doc_id)
 
     async def _persist_quarantine(self, page: QuarantinedPage) -> None:
         async with self._pool.connection() as conn, conn.cursor() as cur:
@@ -1633,7 +2018,7 @@ class Corpus:
         page: CleanedPage,
         chunks: Sequence[VerifiedChunk],
         vectors: Sequence[Sequence[float]],
-    ) -> None:
+    ) -> StagingId:
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
@@ -1667,7 +2052,7 @@ class Corpus:
                 ),
             )
             row = await cur.fetchone()
-            persisted_staging_id = row[0]
+            persisted_staging_id = StagingId(row[0])
 
             await cur.execute(
                 "DELETE FROM document_chunks WHERE staging_id = %s",
@@ -1696,6 +2081,7 @@ class Corpus:
                     ),
                 )
             await conn.commit()
+            return persisted_staging_id
 
     async def retrieve(
         self,

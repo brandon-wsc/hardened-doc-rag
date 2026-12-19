@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -13,9 +18,13 @@ from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import (
     MINHASH_LSH_THRESHOLD,
     MINHASH_NUM_PERM,
+    Corpus,
     DiskCachedPdfExtractor,
     DiskCachedVisualDescriber,
     ExtractedRawPage,
+    ParserUnavailableError,
+    PdfReadFailure,
+    _DoclingWithFallbackExtractor,
     build_dense_retrieval_sql,
     build_hybrid_retrieval_sql,
     build_lexical_tsquery,
@@ -29,17 +38,23 @@ from hardened_doc_rag.corpus import (
     has_image_placeholders,
     inspect_page,
     merge_visual_description,
+    serialize_minhash,
 )
 from hardened_doc_rag.types import (
     PROFILES,
+    VECTOR_DIMENSIONS,
+    ChatMessage,
     ChunkId,
     Citation,
     CitedAnswer,
     CleanedPage,
     DocId,
     DomainId,
+    EmbedPurpose,
+    GenerationOptions,
     GenerationPolicy,
     GroundedEvidence,
+    ModelStreamChunk,
     PdfSource,
     ProfileName,
     QuarantinedPage,
@@ -51,6 +66,8 @@ from hardened_doc_rag.types import (
     SearchFilter,
     Sha256Hex,
     StagingId,
+    Vector,
+    VerifiedChunk,
 )
 
 
@@ -614,6 +631,317 @@ class TestGenerationContractsAndConfig:
         assert policy.retry_temperature == 0.35
         assert policy.retry_frequency_penalty == 0.4
 
+    def test_vlm_model_defaults_to_qwen4_35b_a3b(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("VLM_MODEL", raising=False)
+        settings = AppSettings(_env_file=None)  # type: ignore[call-arg]
+        assert settings.vlm_model == "qwen/qwen4-35b-a3b"
+
+
+class _FakeEmbedProvider:
+    @property
+    def dimensions(self) -> int:
+        return VECTOR_DIMENSIONS
+
+    async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+        _ = purpose
+        zero_vec: Vector = tuple(0.0 for _ in range(VECTOR_DIMENSIONS))
+        return [zero_vec for _ in texts]
+
+    async def stream_structured(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_schema: dict[str, Any],
+        options: GenerationOptions | None = None,
+    ) -> AsyncIterator[ModelStreamChunk]:
+        _ = (messages, json_schema, options)
+        if False:
+            yield  # pragma: no cover
+
+
+class _InMemoryStagingCursor:
+    def __init__(self, pool: _InMemoryStagingPool) -> None:
+        self._pool = pool
+        self._rows: list[tuple[Any, ...]] = []
+
+    async def __aenter__(self) -> _InMemoryStagingCursor:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        _ = args
+
+    async def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
+        normalized = " ".join(sql.split())
+        self._pool.executed_sql.append((normalized, params))
+        self._rows = []
+
+        if "SELECT staging_id, doc_id, content_sha256, minhash_signature FROM doc_staging" in normalized:
+            assert params is not None
+            profile, domain = params
+            self._rows = [
+                (
+                    row["staging_id"],
+                    row["doc_id"],
+                    row["content_sha256"],
+                    row["minhash_signature"],
+                )
+                for row in self._pool.staging_rows.values()
+                if row["profile"] == profile
+                and row["domain"] == domain
+                and row["status"] == "INDEXED"
+            ]
+        elif "SELECT page_number, file_sha256, status FROM doc_staging" in normalized:
+            assert params is not None
+            profile, domain, doc_id = params
+            self._rows = [
+                (row["page_number"], row["file_sha256"], row["status"])
+                for row in self._pool.staging_rows.values()
+                if row["profile"] == profile
+                and row["domain"] == domain
+                and row["doc_id"] == doc_id
+            ]
+        elif normalized.startswith("DELETE FROM doc_staging"):
+            assert params is not None
+            profile, domain, doc_id = params
+            keys_to_delete = [
+                key
+                for key, row in self._pool.staging_rows.items()
+                if row["profile"] == profile
+                and row["domain"] == domain
+                and row["doc_id"] == doc_id
+            ]
+            for key in keys_to_delete:
+                del self._pool.staging_rows[key]
+        elif "INSERT INTO doc_staging" in normalized and "'INDEXED'" in normalized:
+            assert params is not None
+            (
+                staging_id,
+                doc_id,
+                page_number,
+                domain,
+                profile,
+                file_sha256,
+                content_sha256,
+                cleaned_markdown,
+                minhash_signature,
+            ) = params
+            key = (profile, domain, doc_id, page_number)
+            existing = self._pool.staging_rows.get(key)
+            persisted_id = existing["staging_id"] if existing is not None else staging_id
+            self._pool.staging_rows[key] = {
+                "staging_id": persisted_id,
+                "doc_id": doc_id,
+                "page_number": page_number,
+                "domain": domain,
+                "profile": profile,
+                "file_sha256": file_sha256,
+                "content_sha256": content_sha256,
+                "status": "INDEXED",
+                "cleaned_markdown": cleaned_markdown,
+                "minhash_signature": minhash_signature,
+            }
+            self._rows = [(persisted_id,)]
+        elif "INSERT INTO doc_staging" in normalized and "'QUARANTINED'" in normalized:
+            assert params is not None
+            (
+                staging_id,
+                doc_id,
+                page_number,
+                domain,
+                profile,
+                file_sha256,
+                content_sha256,
+                _reason,
+                _detail,
+            ) = params
+            key = (profile, domain, doc_id, page_number)
+            self._pool.staging_rows[key] = {
+                "staging_id": staging_id,
+                "doc_id": doc_id,
+                "page_number": page_number,
+                "domain": domain,
+                "profile": profile,
+                "file_sha256": file_sha256,
+                "content_sha256": content_sha256,
+                "status": "QUARANTINED",
+                "cleaned_markdown": None,
+                "minhash_signature": None,
+            }
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+    async def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+
+class _InMemoryStagingConnection:
+    def __init__(self, pool: _InMemoryStagingPool) -> None:
+        self._pool = pool
+
+    def cursor(self) -> _InMemoryStagingCursor:
+        return _InMemoryStagingCursor(self._pool)
+
+    async def commit(self) -> None:
+        return None
+
+
+class _InMemoryStagingPool:
+    def __init__(self) -> None:
+        self.staging_rows: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+        self.executed_sql: list[tuple[str, tuple[Any, ...] | None]] = []
+
+    @asynccontextmanager
+    async def connection(self) -> AsyncIterator[_InMemoryStagingConnection]:
+        yield _InMemoryStagingConnection(self)
+
+    def seed_indexed_page(
+        self,
+        *,
+        profile: ProfileName,
+        domain: str,
+        doc_id: str,
+        page_number: int,
+        markdown: str,
+    ) -> None:
+        normalized = markdown.strip()
+        self.staging_rows[(profile.value, domain, doc_id, page_number)] = {
+            "staging_id": StagingId(uuid4()),
+            "doc_id": doc_id,
+            "page_number": page_number,
+            "domain": domain,
+            "profile": profile.value,
+            "file_sha256": str(compute_sha256(f"{doc_id}-v1".encode())),
+            "content_sha256": str(compute_sha256(normalized.encode("utf-8"))),
+            "status": "INDEXED",
+            "cleaned_markdown": normalized,
+            "minhash_signature": serialize_minhash(build_minhash(normalized)),
+        }
+
+    def hydration_queries(self) -> list[tuple[str, tuple[Any, ...] | None]]:
+        return [
+            entry
+            for entry in self.executed_sql
+            if "SELECT" in entry[0]
+            and "FROM doc_staging" in entry[0]
+            and "status = 'INDEXED'" in entry[0]
+        ]
+
+
+class _MapPdfExtractor:
+    def __init__(self, pages_by_doc: dict[str, list[ExtractedRawPage]]) -> None:
+        self._pages_by_doc = pages_by_doc
+
+    async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+        return list(self._pages_by_doc[str(source.doc_id)])
+
+
+class TestLazyDomainDedupHydrationAndEviction:
+    async def test_ensure_ready_runs_ddl_only_without_querying_doc_staging(self) -> None:
+        pool = _InMemoryStagingPool()
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="finance",
+            doc_id="existing_doc",
+            page_number=1,
+            markdown="Consolidated revenue for fiscal year 2024 totaled fifty million dollars.",
+        )
+        corpus = Corpus(pool, _FakeEmbedProvider())
+
+        await corpus.ensure_ready()
+
+        assert len(pool.executed_sql) == 1
+        assert "CREATE TABLE" in pool.executed_sql[0][0]
+        assert not any(
+            "SELECT" in sql and "FROM doc_staging" in sql for sql, _ in pool.executed_sql
+        )
+
+    async def test_ingest_hydrates_target_domain_once_and_evicts_only_reingested_doc(self) -> None:
+        other_text = (
+            "Consolidated statements of cash flows for the fiscal year ended December 31, 2024. "
+            "Operating activities provided twenty four million dollars in net cash inflows."
+        )
+        doc_a_page_1 = (
+            "Quarterly segment breakdown of enterprise cloud subscriptions and renewals. "
+            "Annual recurring revenue expanded eighteen percent across North America."
+        )
+        doc_a_page_2_revised = (
+            "Revised guidance for capital expenditure allocations across data center regions. "
+            "Infrastructure investments focus on high density compute clusters."
+        )
+
+        pool = _InMemoryStagingPool()
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="finance",
+            doc_id="doc_other",
+            page_number=1,
+            markdown=other_text,
+        )
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="legal",
+            doc_id="doc_legal",
+            page_number=1,
+            markdown="Master services agreement indemnification clause and governing law terms.",
+        )
+
+        pages_by_doc: dict[str, list[ExtractedRawPage]] = {
+            "doc_a": [
+                ExtractedRawPage(page_number=1, markdown=doc_a_page_1, parser_used="docling"),
+                ExtractedRawPage(page_number=2, markdown=other_text, parser_used="docling"),
+            ]
+        }
+        corpus = Corpus(
+            pool,
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        source_v1 = PdfSource(
+            doc_id=DocId("doc_a"),
+            domain=DomainId("finance"),
+            raw_bytes=b"%PDF-1.4 doc-a-v1",
+        )
+
+        first = await corpus.ingest([source_v1])
+        assert first.documents[0].indexed_pages == 1
+        assert first.documents[0].quarantined_pages == 1
+        assert first.documents[0].quarantine_breakdown == {QuarantineReason.EXACT_DUPLICATE: 1}
+        assert len(pool.hydration_queries()) == 1
+        assert pool.hydration_queries()[0][1] == (ProfileName.V3_HARDENED.value, "finance")
+
+        pages_by_doc["doc_a"] = [
+            ExtractedRawPage(page_number=1, markdown=doc_a_page_1, parser_used="docling"),
+            ExtractedRawPage(page_number=2, markdown=other_text, parser_used="docling"),
+            ExtractedRawPage(
+                page_number=3,
+                markdown=other_text + " Note 1.",
+                parser_used="docling",
+            ),
+        ]
+        forced = await corpus.ingest([source_v1], force_reingest=True)
+        assert forced.documents[0].indexed_pages == 1
+        assert forced.documents[0].quarantined_pages == 2
+        assert forced.documents[0].quarantine_breakdown == {
+            QuarantineReason.EXACT_DUPLICATE: 1,
+            QuarantineReason.NEAR_DUPLICATE: 1,
+        }
+        assert len(pool.hydration_queries()) == 1
+
+        pages_by_doc["doc_a"] = [
+            ExtractedRawPage(page_number=1, markdown=doc_a_page_1, parser_used="docling"),
+            ExtractedRawPage(page_number=2, markdown=doc_a_page_2_revised, parser_used="docling"),
+        ]
+        source_v2 = PdfSource(
+            doc_id=DocId("doc_a"),
+            domain=DomainId("finance"),
+            raw_bytes=b"%PDF-1.4 doc-a-v2",
+        )
+        revised = await corpus.ingest([source_v2])
+        assert revised.documents[0].indexed_pages == 2
+        assert revised.documents[0].quarantined_pages == 0
+        assert len(pool.hydration_queries()) == 1
+
 
 class TestDynamicRetrievalSqlBuilders:
     def test_hybrid_sql_omits_shared_filtered_cte_and_nullable_predicates(self) -> None:
@@ -664,3 +992,524 @@ class TestDynamicRetrievalSqlBuilders:
         assert "doc_id = %s" in sql
         assert "has_table = %s" not in sql
         assert sql.count("%s") == len(params)
+
+
+class TestDoclingExtractorAndParseCacheHardening:
+    async def test_missing_docling_raises_parser_unavailable_and_corpus_propagates(self) -> None:
+        def _missing_docling_factory() -> Any:
+            raise ModuleNotFoundError("No module named 'docling'")
+
+        extractor = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            converter_factory=_missing_docling_factory,
+        )
+        source = _sample_source()
+
+        with pytest.raises(ParserUnavailableError, match="uv sync --frozen --extra docling"):
+            await extractor.extract_pages(source)
+
+        pool = _InMemoryStagingPool()
+        corpus = Corpus(pool, _FakeEmbedProvider(), extractor=extractor)
+        with pytest.raises(ParserUnavailableError):
+            await corpus.ingest([source])
+        assert pool.staging_rows == {}
+
+    async def test_missing_docling_preserves_existing_staging_on_revised_bytes(self) -> None:
+        def _missing_docling_factory() -> Any:
+            raise ModuleNotFoundError("No module named 'docling'")
+
+        pool = _InMemoryStagingPool()
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="finance",
+            doc_id="10k_2024",
+            page_number=1,
+            markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+        )
+        existing_row = dict(pool.staging_rows)
+        extractor = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            converter_factory=_missing_docling_factory,
+        )
+        corpus = Corpus(pool, _FakeEmbedProvider(), extractor=extractor)
+
+        with pytest.raises(ParserUnavailableError):
+            await corpus.ingest([_sample_source()])
+
+        assert pool.staging_rows == existing_row
+
+    async def test_allow_fallback_uses_pymupdf_when_docling_missing(self) -> None:
+        def _missing_docling_factory() -> Any:
+            raise ModuleNotFoundError("No module named 'docling'")
+
+        class _FallbackStubExtractor(_DoclingWithFallbackExtractor):
+            def _extract_with_pymupdf_pdfplumber(
+                self, source: PdfSource
+            ) -> list[ExtractedRawPage]:
+                _ = source
+                return [
+                    ExtractedRawPage(
+                        page_number=1,
+                        markdown="Fallback extracted financial prose exceeding forty characters.",
+                        parser_used="pymupdf_pdfplumber",
+                    )
+                ]
+
+        extractor = _FallbackStubExtractor(
+            allow_fallback=True,
+            converter_factory=_missing_docling_factory,
+        )
+        pages = await extractor.extract_pages(_sample_source())
+
+        assert [page.parser_used for page in pages] == ["pymupdf_pdfplumber"]
+
+    async def test_conversion_import_error_is_quarantined_without_aborting_batch(self) -> None:
+        class _ImportFailingConverter:
+            def convert(self, stream: Any) -> Any:
+                _ = stream
+                raise ImportError("No module named 'docling_ocr_backend'")
+
+        extractor = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            converter_factory=_ImportFailingConverter,
+        )
+        pool = _InMemoryStagingPool()
+        corpus = Corpus(pool, _FakeEmbedProvider(), extractor=extractor)
+        report = await corpus.ingest([_sample_source()], continue_on_error=True)
+
+        assert report.failed_documents == 0
+        assert report.documents[0].quarantined_pages == 1
+        assert report.documents[0].quarantine_breakdown == {
+            QuarantineReason.UNPARSEABLE_CONTAINER: 1
+        }
+
+    async def test_docling_converter_instance_is_reused_across_documents(self) -> None:
+        factory_calls = 0
+        convert_calls = 0
+
+        class _FakeDoc:
+            def __init__(self, label: str) -> None:
+                self.pages = {1: object(), 2: object()}
+                self._label = label
+
+            def export_to_markdown(self, *, page_no: int) -> str:
+                return f"# {self._label} page {page_no} with sufficient financial prose content."
+
+        class _FakeResult:
+            def __init__(self, label: str) -> None:
+                self.document = _FakeDoc(label)
+
+        class _FakeConverter:
+            def convert(self, stream: Any) -> _FakeResult:
+                nonlocal convert_calls
+                _ = stream
+                convert_calls += 1
+                return _FakeResult(f"doc-{convert_calls}")
+
+        def _factory() -> _FakeConverter:
+            nonlocal factory_calls
+            factory_calls += 1
+            return _FakeConverter()
+
+        extractor = _DoclingWithFallbackExtractor(allow_fallback=False, converter_factory=_factory)
+        src_a = PdfSource(doc_id=DocId("doc_a"), domain=DomainId("finance"), raw_bytes=b"%PDF-a")
+        src_b = PdfSource(doc_id=DocId("doc_b"), domain=DomainId("finance"), raw_bytes=b"%PDF-b")
+
+        pages_a = await extractor.extract_pages(src_a)
+        pages_b = await extractor.extract_pages(src_b)
+
+        assert factory_calls == 1
+        assert convert_calls == 2
+        assert [p.parser_used for p in pages_a] == ["docling", "docling"]
+        assert [p.parser_used for p in pages_b] == ["docling", "docling"]
+
+    async def test_disk_cache_skips_writing_fallback_and_ignores_poisoned_entries(
+        self, tmp_path: Path
+    ) -> None:
+        cache_dir = tmp_path / "parse_cache"
+        source = _sample_source()
+        file_sha = compute_sha256(source.raw_bytes)
+        cache_file = cache_dir / f"{file_sha}.json"
+
+        fallback_calls = 0
+
+        class _FallbackExtractor:
+            async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+                nonlocal fallback_calls
+                _ = source
+                fallback_calls += 1
+                return [
+                    ExtractedRawPage(
+                        page_number=1,
+                        markdown="Fallback extracted financial text exceeding forty characters.",
+                        parser_used="pymupdf_pdfplumber",
+                    )
+                ]
+
+        cached_fallback = DiskCachedPdfExtractor(
+            cache_dir, inner=_FallbackExtractor(), allow_fallback=True
+        )
+        await cached_fallback.extract_pages(source)
+        await cached_fallback.extract_pages(source)
+        assert fallback_calls == 2
+        assert not cache_file.exists()
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "doc_id": str(source.doc_id),
+                    "file_sha256": str(file_sha),
+                    "pages": [
+                        {
+                            "page_number": 1,
+                            "markdown": "Poisoned fallback cache content.",
+                            "parser_used": "pymupdf_pdfplumber",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        docling_calls = 0
+
+        class _CanonicalDoclingExtractor:
+            async def extract_pages(self, source: PdfSource) -> list[ExtractedRawPage]:
+                nonlocal docling_calls
+                _ = source
+                docling_calls += 1
+                return [
+                    ExtractedRawPage(
+                        page_number=1,
+                        markdown="# Canonical Docling Output",
+                        parser_used="docling",
+                    )
+                ]
+
+        strict_cache = DiskCachedPdfExtractor(
+            cache_dir, inner=_CanonicalDoclingExtractor(), allow_fallback=False
+        )
+        first = await strict_cache.extract_pages(source)
+        second = await strict_cache.extract_pages(source)
+        assert docling_calls == 1
+        assert first == second
+        assert first[0].parser_used == "docling"
+        assert first[0].markdown == "# Canonical Docling Output"
+
+    async def test_ingest_report_populates_parser_breakdown(self) -> None:
+        pool = _InMemoryStagingPool()
+        pages_by_doc: dict[str, list[ExtractedRawPage]] = {
+            "doc_1": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+                    parser_used="docling",
+                ),
+                ExtractedRawPage(
+                    page_number=2,
+                    markdown="Balance sheet overview covering cash equivalents and short-term debt.",
+                    parser_used="docling+vlm",
+                ),
+            ],
+            "doc_2": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Cash flow summary describing capital expenditures and free cash flow.",
+                    parser_used="docling",
+                ),
+            ],
+        }
+        corpus = Corpus(pool, _FakeEmbedProvider(), extractor=_MapPdfExtractor(pages_by_doc))
+        sources = [
+            PdfSource(doc_id=DocId("doc_1"), domain=DomainId("finance"), raw_bytes=b"%PDF-1"),
+            PdfSource(doc_id=DocId("doc_2"), domain=DomainId("finance"), raw_bytes=b"%PDF-2"),
+        ]
+
+        report = await corpus.ingest(sources)
+        assert report.documents[0].parser_breakdown == {"docling": 1, "docling+vlm": 1}
+        assert report.documents[1].parser_breakdown == {"docling": 1}
+        assert report.parser_breakdown == {"docling": 2, "docling+vlm": 1}
+
+
+class TestStreamingIngestIsolationAndProgress:
+    async def test_ingest_streams_generator_isolates_doc_errors_and_emits_progress(self) -> None:
+        pool = _InMemoryStagingPool()
+        pages_by_doc: dict[str, list[ExtractedRawPage]] = {
+            "doc_ok_1": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+                    parser_used="docling",
+                )
+            ],
+            "doc_boom": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Balance sheet overview covering cash equivalents and short-term debt.",
+                    parser_used="docling",
+                )
+            ],
+            "doc_ok_2": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Cash flow summary describing capital expenditures and free cash flow.",
+                    parser_used="docling",
+                )
+            ],
+        }
+
+        class _FlakyEmbedProvider(_FakeEmbedProvider):
+            async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+                if any("Balance sheet" in t for t in texts):
+                    raise RuntimeError("transient embedding failure")
+                return await super().embed(texts, purpose=purpose)
+
+        corpus = Corpus(pool, _FlakyEmbedProvider(), extractor=_MapPdfExtractor(pages_by_doc))
+        yielded: list[str] = []
+
+        def _gen_sources() -> Any:
+            for doc_id, raw in (
+                ("doc_ok_1", b"%PDF-ok-1"),
+                ("doc_boom", b"%PDF-boom"),
+                ("doc_ok_2", b"%PDF-ok-2"),
+            ):
+                yielded.append(doc_id)
+                yield PdfSource(doc_id=DocId(doc_id), domain=DomainId("finance"), raw_bytes=raw)
+
+        progress_lines: list[str] = []
+        report = await corpus.ingest(
+            _gen_sources(),
+            continue_on_error=True,
+            total_documents=3,
+            on_progress=progress_lines.append,
+        )
+
+        assert yielded == ["doc_ok_1", "doc_boom", "doc_ok_2"]
+        assert len(report.documents) == 3
+        assert report.total_indexed_pages == 2
+        assert report.failed_documents == 1
+        assert report.documents[0].error is None
+        assert report.documents[1].error == "RuntimeError: transient embedding failure"
+        assert report.documents[2].error is None
+        assert len(progress_lines) == 3
+        assert progress_lines[0].startswith("[1/3] doc_ok_1 indexed=1 quarantined=0")
+        assert "eta=" in progress_lines[0]
+        assert "[2/3] doc_boom failed (RuntimeError: transient embedding failure)" in progress_lines[1]
+        assert "failed=1" in progress_lines[2]
+
+        # Without total_documents on a generator, progress uses [done] without eta=
+        progress_no_total: list[str] = []
+        single_gen = (
+            PdfSource(doc_id=DocId("doc_ok_1"), domain=DomainId("finance"), raw_bytes=b"%PDF-ok-1")
+            for _ in range(1)
+        )
+        skipped_report = await corpus.ingest(single_gen, on_progress=progress_no_total.append)
+        assert skipped_report.documents[0].skipped_idempotent is True
+        assert progress_no_total[0].startswith("[1] doc_ok_1 skipped")
+        assert "eta=" not in progress_no_total[0]
+
+    async def test_ingest_advances_source_iterator_off_event_loop_thread(self) -> None:
+        main_thread = threading.get_ident()
+        iterator_threads: list[int] = []
+        pages_by_doc = {
+            "doc_offload": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+                    parser_used="docling",
+                )
+            ]
+        }
+
+        def _gen_sources() -> Any:
+            iterator_threads.append(threading.get_ident())
+            yield PdfSource(
+                doc_id=DocId("doc_offload"),
+                domain=DomainId("finance"),
+                raw_bytes=b"%PDF-offload",
+            )
+
+        corpus = Corpus(
+            _InMemoryStagingPool(),
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        report = await corpus.ingest(_gen_sources())
+
+        assert report.total_indexed_pages == 1
+        assert iterator_threads
+        assert iterator_threads[0] != main_thread
+
+    async def test_failed_document_reports_partially_indexed_pages(self) -> None:
+        pool = _InMemoryStagingPool()
+        pages_by_doc = {
+            "doc_partial": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+                    parser_used="docling",
+                ),
+                ExtractedRawPage(
+                    page_number=2,
+                    markdown="Balance sheet overview covering cash equivalents and short-term debt.",
+                    parser_used="docling",
+                ),
+            ]
+        }
+
+        class _FailAfterFirstPersist(Corpus):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._persist_calls = 0
+
+            async def _persist_indexed_page(
+                self,
+                page: CleanedPage,
+                chunks: Sequence[VerifiedChunk],
+                vectors: Sequence[Sequence[float]],
+            ) -> StagingId:
+                self._persist_calls += 1
+                if self._persist_calls > 1:
+                    raise RuntimeError("persist failed mid-document")
+                return await super()._persist_indexed_page(page, chunks, vectors)
+
+        corpus = _FailAfterFirstPersist(
+            pool,
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        report = await corpus.ingest(
+            [
+                PdfSource(
+                    doc_id=DocId("doc_partial"),
+                    domain=DomainId("finance"),
+                    raw_bytes=b"%PDF-persist",
+                )
+            ],
+            continue_on_error=True,
+        )
+
+        status = report.documents[0]
+        assert status.error == "RuntimeError: persist failed mid-document"
+        assert status.indexed_pages == 1
+        assert status.chunks_written == 1
+        assert status.quarantined_pages == 0
+        assert status.parser_breakdown == {"docling": 2}
+        assert report.total_indexed_pages == 1
+
+    async def test_failed_document_reports_partial_quarantine_counts(self) -> None:
+        pool = _InMemoryStagingPool()
+        duplicate_markdown = (
+            "Quarterly revenue report detailing cloud growth across enterprise accounts."
+        )
+        unique_markdown = (
+            "Balance sheet overview covering cash equivalents and short-term debt."
+        )
+        pool.seed_indexed_page(
+            profile=ProfileName.V3_HARDENED,
+            domain="finance",
+            doc_id="doc_other",
+            page_number=1,
+            markdown=duplicate_markdown,
+        )
+        pages_by_doc = {
+            "doc_partial": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown=duplicate_markdown,
+                    parser_used="docling",
+                ),
+                ExtractedRawPage(
+                    page_number=2,
+                    markdown=unique_markdown,
+                    parser_used="docling",
+                ),
+            ]
+        }
+
+        class _FailingEmbedProvider(_FakeEmbedProvider):
+            async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+                _ = (texts, purpose)
+                raise RuntimeError("embed endpoint unavailable")
+
+        corpus = Corpus(
+            pool,
+            _FailingEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        report = await corpus.ingest(
+            [
+                PdfSource(
+                    doc_id=DocId("doc_partial"),
+                    domain=DomainId("finance"),
+                    raw_bytes=b"%PDF-quarantine",
+                )
+            ],
+            continue_on_error=True,
+        )
+
+        status = report.documents[0]
+        assert status.error == "RuntimeError: embed endpoint unavailable"
+        assert status.indexed_pages == 0
+        assert status.quarantined_pages == 1
+        assert status.quarantine_breakdown == {QuarantineReason.EXACT_DUPLICATE: 1}
+        assert status.parser_breakdown == {"docling": 2}
+
+    async def test_ingest_isolates_lazy_pdf_read_failures(self) -> None:
+        pages_by_doc = {
+            "doc_ok": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown=(
+                        "Quarterly revenue report detailing cloud growth across enterprise accounts."
+                    ),
+                    parser_used="docling",
+                )
+            ]
+        }
+        corpus = Corpus(
+            _InMemoryStagingPool(),
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        unreadable = PdfReadFailure(
+            doc_id=DocId("doc_missing"),
+            cause=FileNotFoundError("gone.pdf"),
+        )
+        readable = PdfSource(
+            doc_id=DocId("doc_ok"),
+            domain=DomainId("finance"),
+            raw_bytes=b"%PDF-ok",
+        )
+        progress_lines: list[str] = []
+
+        report = await corpus.ingest(
+            [unreadable, readable],
+            continue_on_error=True,
+            total_documents=2,
+            on_progress=progress_lines.append,
+        )
+
+        assert report.failed_documents == 1
+        assert report.documents[0].doc_id == DocId("doc_missing")
+        assert report.documents[0].error == "FileNotFoundError: gone.pdf"
+        assert report.documents[1].indexed_pages == 1
+        assert "doc_missing failed (FileNotFoundError: gone.pdf)" in progress_lines[0]
+
+        with pytest.raises(FileNotFoundError):
+            await corpus.ingest([unreadable], continue_on_error=False)
+
+    async def test_continue_on_error_still_propagates_parser_unavailable(self) -> None:
+        def _missing_docling_factory() -> Any:
+            raise ModuleNotFoundError("No module named 'docling'")
+
+        extractor = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            converter_factory=_missing_docling_factory,
+        )
+        corpus = Corpus(_InMemoryStagingPool(), _FakeEmbedProvider(), extractor=extractor)
+
+        with pytest.raises(ParserUnavailableError):
+            await corpus.ingest([_sample_source()], continue_on_error=True)

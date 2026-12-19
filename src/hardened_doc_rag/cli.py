@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Annotated, Any
 
 import typer
 import uvicorn
 
 from hardened_doc_rag.config import AppSettings
-from hardened_doc_rag.corpus import Corpus
+from hardened_doc_rag.corpus import Corpus, ParserUnavailableError, PdfReadFailure
 from hardened_doc_rag.eval_harness import (
     UNIDOC_DOMAINS,
     BenchmarkComparison,
@@ -37,10 +37,25 @@ from hardened_doc_rag.providers import (
     make_visual_describer,
 )
 from hardened_doc_rag.query_engine import QueryEngine
-from hardened_doc_rag.types import PROFILES, DocId, DomainId, PdfSource, ProfileName
+from hardened_doc_rag.types import (
+    PROFILES,
+    DocId,
+    DomainId,
+    PdfSource,
+    ProfileName,
+    ProviderError,
+)
 from hardened_doc_rag.web import create_app_from_env, make_db_pool
 
-__all__ = ["app", "load_pdf_sources", "main", "parse_profile_list", "parse_unidoc_dataset_spec"]
+__all__ = [
+    "app",
+    "discover_pdf_paths",
+    "iter_pdf_sources",
+    "load_pdf_sources",
+    "main",
+    "parse_profile_list",
+    "parse_unidoc_dataset_spec",
+]
 
 app = typer.Typer(
     name="hardened-rag",
@@ -49,40 +64,82 @@ app = typer.Typer(
 )
 
 
-def load_pdf_sources(path: pathlib.Path, *, domain: str) -> list[PdfSource]:
-    """Load one PDF file or all sorted `*.pdf` files in a directory into PdfSource objects."""
+def discover_pdf_paths(path: pathlib.Path, *, recursive: bool = True) -> list[pathlib.Path]:
+    """Discover one PDF file or sorted `*.pdf` files in a directory (ignoring dot-prefixed paths)."""
     if not path.exists():
         raise FileNotFoundError(f"Path does not exist: {path}")
+    if path.is_file():
+        return [path]
 
-    pdf_files = (
-        [path]
-        if path.is_file()
-        else sorted(p for p in path.glob("*.pdf") if not p.name.startswith("."))
+    candidates = path.rglob("*.pdf") if recursive else path.glob("*.pdf")
+    pdf_files = sorted(
+        p
+        for p in candidates
+        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(path).parts)
     )
     if not pdf_files:
         raise ValueError(f"No PDF files found at: {path}")
-
-    domain_id = DomainId(domain)
-    sources: list[PdfSource] = []
+    by_stem: dict[str, list[pathlib.Path]] = {}
     for pdf_file in pdf_files:
-        sources.append(
-            PdfSource(
-                doc_id=DocId(pdf_file.stem),
-                domain=domain_id,
-                raw_bytes=pdf_file.read_bytes(),
-                source_name=pdf_file.name,
-            )
+        by_stem.setdefault(pdf_file.stem, []).append(pdf_file)
+    duplicates = {stem: files for stem, files in by_stem.items() if len(files) > 1}
+    if duplicates:
+        detail = "; ".join(
+            f"{stem}: {', '.join(str(f) for f in files)}"
+            for stem, files in sorted(duplicates.items())
         )
+        raise ValueError(
+            "Duplicate PDF file stems map to the same doc_id "
+            f"(rename the files or use --no-recursive): {detail}"
+        )
+    return pdf_files
+
+
+def iter_pdf_sources(
+    pdf_paths: Sequence[pathlib.Path], *, domain: str
+) -> Iterator[PdfSource | PdfReadFailure]:
+    """Lazily read one PDF file at a time into PdfSource objects."""
+    domain_id = DomainId(domain)
+    for pdf_file in pdf_paths:
+        doc_id = DocId(pdf_file.stem)
+        try:
+            raw_bytes = pdf_file.read_bytes()
+        except OSError as exc:
+            yield PdfReadFailure(doc_id=doc_id, cause=exc)
+            continue
+        yield PdfSource(
+            doc_id=doc_id,
+            domain=domain_id,
+            raw_bytes=raw_bytes,
+            source_name=pdf_file.name,
+        )
+
+
+def load_pdf_sources(
+    path: pathlib.Path, *, domain: str, recursive: bool = True
+) -> list[PdfSource]:
+    """Load one PDF file or all sorted `*.pdf` files in a directory into PdfSource objects."""
+    sources: list[PdfSource] = []
+    for source in iter_pdf_sources(
+        discover_pdf_paths(path, recursive=recursive), domain=domain
+    ):
+        if isinstance(source, PdfReadFailure):
+            raise source.cause
+        sources.append(source)
     return sources
 
 
 async def _run_ingest(
-    sources: list[PdfSource],
+    sources: Iterable[PdfSource | PdfReadFailure],
     *,
     profile: ProfileName,
     force: bool,
     parse_cache_dir: pathlib.Path | None,
     enable_vlm: bool,
+    allow_fallback_parser: bool = False,
+    total_documents: int | None = None,
+    continue_on_error: bool = True,
+    on_progress: Callable[[str], None] | None = None,
     settings: AppSettings,
 ) -> dict[str, Any]:
     provider = make_provider(settings)
@@ -97,29 +154,67 @@ async def _run_ingest(
             profile=PROFILES[profile],
             thresholds=settings.relevance_thresholds,
             parse_cache_dir=resolved_cache_dir,
+            allow_fallback_parser=allow_fallback_parser,
             visual_describer=visual_describer,
         )
         await corpus.ensure_ready()
-        report = await corpus.ingest(sources, force_reingest=force)
+        report = await corpus.ingest(
+            sources,
+            force_reingest=force,
+            continue_on_error=continue_on_error,
+            on_progress=on_progress,
+            total_documents=total_documents,
+        )
+
+    documents_payload: list[dict[str, Any]] = []
+    for doc in report.documents:
+        entry: dict[str, Any] = {
+            "doc_id": str(doc.doc_id),
+            "indexed_pages": doc.indexed_pages,
+            "quarantined_pages": doc.quarantined_pages,
+            "skipped_idempotent": doc.skipped_idempotent,
+            "quarantine_breakdown": {
+                reason.value: count for reason, count in doc.quarantine_breakdown.items()
+            },
+            "parser_breakdown": doc.parser_breakdown,
+        }
+        if doc.error is not None:
+            entry["error"] = doc.error
+        documents_payload.append(entry)
 
     return {
         "profile": report.profile.value,
         "total_documents": len(report.documents),
         "total_indexed_pages": report.total_indexed_pages,
         "total_quarantined_pages": report.total_quarantined_pages,
-        "documents": [
-            {
-                "doc_id": str(doc.doc_id),
-                "indexed_pages": doc.indexed_pages,
-                "quarantined_pages": doc.quarantined_pages,
-                "skipped_idempotent": doc.skipped_idempotent,
-                "quarantine_breakdown": {
-                    reason.value: count for reason, count in doc.quarantine_breakdown.items()
-                },
-            }
-            for doc in report.documents
-        ],
+        "total_failed_documents": report.failed_documents,
+        "parser_breakdown": report.parser_breakdown,
+        "documents": documents_payload,
     }
+
+
+def _write_failures_manifest(
+    failures_output: pathlib.Path,
+    *,
+    domain: str,
+    documents: Sequence[Mapping[str, Any]],
+) -> None:
+    failed_docs = [doc for doc in documents if doc.get("error")]
+    if not failed_docs:
+        failures_output.unlink(missing_ok=True)
+        return
+    failures_output.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(
+            {
+                "doc_id": doc["doc_id"],
+                "domain": domain,
+                "error": doc["error"],
+            }
+        )
+        for doc in failed_docs
+    ]
+    failures_output.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 @app.command()
@@ -146,24 +241,83 @@ def ingest(
             help="Use configured VLM_MODEL to describe chart/figure pages (V3_HARDENED only).",
         ),
     ] = True,
+    allow_fallback_parser: Annotated[
+        bool,
+        typer.Option(
+            "--allow-fallback-parser",
+            help="Allow falling back to PyMuPDF+pdfplumber when Docling is unavailable or fails.",
+        ),
+    ] = False,
+    recursive: Annotated[
+        bool,
+        typer.Option(
+            "--recursive/--no-recursive",
+            help="Recursively scan subdirectories for PDF files.",
+        ),
+    ] = True,
+    continue_on_error: Annotated[
+        bool,
+        typer.Option(
+            "--continue-on-error/--fail-fast",
+            help="Isolate per-document failures instead of aborting the batch.",
+        ),
+    ] = True,
+    failures_output: Annotated[
+        pathlib.Path | None,
+        typer.Option(
+            "--failures-output",
+            help="Optional JSONL file path to write failed document entries.",
+        ),
+    ] = None,
 ) -> None:
     """Parse, quarantine, chunk, dedup, embed, and index PDFs into PostgreSQL."""
+    if failures_output is not None:
+        failures_output.unlink(missing_ok=True)
+
     try:
-        sources = load_pdf_sources(path, domain=domain)
+        pdf_paths = discover_pdf_paths(path, recursive=recursive)
     except (FileNotFoundError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    summary = asyncio.run(
-        _run_ingest(
-            sources,
-            profile=profile,
-            force=force,
-            parse_cache_dir=parse_cache_dir,
-            enable_vlm=vlm,
-            settings=AppSettings(),
+    try:
+        summary = asyncio.run(
+            _run_ingest(
+                iter_pdf_sources(pdf_paths, domain=domain),
+                profile=profile,
+                force=force,
+                parse_cache_dir=parse_cache_dir,
+                enable_vlm=vlm,
+                allow_fallback_parser=allow_fallback_parser,
+                total_documents=len(pdf_paths),
+                continue_on_error=continue_on_error,
+                on_progress=lambda msg: typer.echo(msg, err=True),
+                settings=AppSettings(),
+            )
         )
+    except (ParserUnavailableError, ProviderError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if failures_output is not None:
+        _write_failures_manifest(
+            failures_output,
+            domain=domain,
+            documents=summary.get("documents", []),
+        )
+
+    parser_breakdown: dict[str, int] = summary.get("parser_breakdown", {})
+    fallback_pages = sum(
+        count
+        for parser, count in parser_breakdown.items()
+        if parser.startswith("pymupdf_pdfplumber")
     )
+    if fallback_pages > 0:
+        typer.echo(
+            f"Warning: {fallback_pages} page(s) were parsed with the PyMuPDF+pdfplumber fallback "
+            "instead of Docling (not written to parse cache).",
+            err=True,
+        )
     typer.echo(json.dumps(summary, indent=2))
 
 

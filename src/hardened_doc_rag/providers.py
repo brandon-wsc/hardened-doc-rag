@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import math
 import os
 import pathlib
 import re
@@ -164,6 +165,23 @@ def _translate_provider_error(exc: Exception, *, model_id: str) -> ProviderError
     )
 
 
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return min(60.0, seconds)
+
+
 class OpenAIModelProvider:
     """Narrow ModelProvider backed by openai.AsyncOpenAI (OpenRouter or OpenAI)."""
 
@@ -178,6 +196,8 @@ class OpenAIModelProvider:
         embedding_api_key: str | None = None,
         embedding_base_url: str | None = None,
         embed_batch_size: int = 64,
+        embed_max_retries: int = 5,
+        embed_retry_base_seconds: float = 1.0,
         timeout_seconds: float = 60.0,
         max_tokens: int = 8192,
         disable_reasoning: bool = False,
@@ -191,6 +211,8 @@ class OpenAIModelProvider:
         self._embedding_model = embedding_model
         self._dimensions = dimensions
         self._embed_batch_size = embed_batch_size
+        self._embed_max_retries = max(0, embed_max_retries)
+        self._embed_retry_base_seconds = embed_retry_base_seconds
         self._max_tokens = max_tokens
         self._disable_reasoning = disable_reasoning
         self._max_consecutive_whitespace = max_consecutive_whitespace
@@ -232,12 +254,49 @@ class OpenAIModelProvider:
         sibling._embedding_model = self._embedding_model
         sibling._dimensions = self._dimensions
         sibling._embed_batch_size = self._embed_batch_size
+        sibling._embed_max_retries = self._embed_max_retries
+        sibling._embed_retry_base_seconds = self._embed_retry_base_seconds
         sibling._max_tokens = self._max_tokens
         sibling._disable_reasoning = self._disable_reasoning
         sibling._max_consecutive_whitespace = self._max_consecutive_whitespace
         sibling._chat_client = self._chat_client
         sibling._embed_client = self._embed_client
         return sibling
+
+    async def _embed_batch_with_retry(self, batch: list[str]) -> list[Vector]:
+        resp: Any = None
+        for attempt in range(self._embed_max_retries + 1):
+            try:
+                resp = await self._embed_client.embeddings.create(
+                    model=self._embedding_model,
+                    input=batch,
+                    dimensions=self._dimensions,
+                )
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                translated = _translate_provider_error(exc, model_id=self._embedding_model)
+                if not translated.retryable or attempt >= self._embed_max_retries:
+                    raise translated from exc
+                retry_after = _extract_retry_after_seconds(exc)
+                delay = (
+                    retry_after
+                    if retry_after is not None
+                    else min(60.0, self._embed_retry_base_seconds * (2**attempt))
+                )
+                await asyncio.sleep(delay)
+
+        ordered = sorted(resp.data, key=lambda item: item.index)
+        vectors: list[Vector] = []
+        for item in ordered:
+            vec = tuple(float(x) for x in item.embedding)
+            if len(vec) != self._dimensions:
+                raise ValueError(
+                    f"Embedding model returned {len(vec)} dims, expected {self._dimensions}"
+                )
+            vectors.append(vec)
+        return vectors
 
     async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
         """Embed text batches via /embeddings (OpenRouter / OpenAI compatible)."""
@@ -248,22 +307,7 @@ class OpenAIModelProvider:
         vectors: list[Vector] = []
         for start in range(0, len(texts), self._embed_batch_size):
             batch = list(texts[start : start + self._embed_batch_size])
-            try:
-                resp = await self._embed_client.embeddings.create(
-                    model=self._embedding_model,
-                    input=batch,
-                    dimensions=self._dimensions,
-                )
-            except Exception as exc:
-                raise _translate_provider_error(exc, model_id=self._embedding_model) from exc
-            ordered = sorted(resp.data, key=lambda item: item.index)
-            for item in ordered:
-                vec = tuple(float(x) for x in item.embedding)
-                if len(vec) != self._dimensions:
-                    raise ValueError(
-                        f"Embedding model returned {len(vec)} dims, expected {self._dimensions}"
-                    )
-                vectors.append(vec)
+            vectors.extend(await self._embed_batch_with_retry(batch))
         return vectors
 
     def _build_stream_kwargs(
