@@ -22,5 +22,5 @@ Terms only — no implementation details. Add or sharpen terms via domain modeli
 
 - **Cited Answer**: A validated response pairing answer text with explicit document, page, and verbatim quote citations grounded in the retrieved chunks.
 - **Self-Healing Retry**: Bounded regeneration attempt(s) triggered when model output fails schema validation or cites a chunk/page absent from retrieved evidence.
-- **Magic Link Session**: An authenticated demo session established via a single-click signed token, bound to per-session rate limits and a global daily turn budget.
+- **Magic Link Session**: An authenticated demo session established through either a single-click signed link or a shared access password, bound to per-session rate limits and a global daily turn budget.
 - **Turn Budget**: The bounded quota of query turns permitted per session window and globally per day; refused turns consume budget to bound embedding costs.

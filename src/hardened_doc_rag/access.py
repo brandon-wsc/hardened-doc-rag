@@ -13,6 +13,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from urllib.parse import parse_qsl, urlsplit
 
 from hardened_doc_rag.types import AuthIdentity, SessionId
 
@@ -22,9 +23,11 @@ __all__ = [
     "AccessGate",
     "AccessPolicy",
     "AuthRejected",
+    "AuthThrottled",
     "QuotaPermit",
     "QuotaRejected",
     "SessionGrant",
+    "extract_credential_candidate",
 ]
 
 COOKIE_NAME = "rag_demo_session"
@@ -35,16 +38,29 @@ AUTH_HEADER = "x-authenticated-user"
 class AccessPolicy:
     magic_token: str
     hmac_secret: str
+    access_password: str | None = None
     session_ttl_seconds: int = 86_400
     per_session_limit: int = 15
     window_seconds: int = 600
     daily_global_budget: int = 150
+    login_max_failures: int = 5
+    login_failure_window_seconds: int = 300
 
     def __post_init__(self) -> None:
         if len(self.magic_token) < 16:
             raise ValueError("magic_token must be at least 16 characters")
         if len(self.hmac_secret) < 32:
             raise ValueError("hmac_secret must be at least 32 characters")
+        if self.access_password is not None and len(self.access_password) < 8:
+            raise ValueError("access_password must be at least 8 characters")
+        if self.login_max_failures < 1:
+            raise ValueError("login_max_failures must be at least 1")
+        if self.login_failure_window_seconds < 1:
+            raise ValueError("login_failure_window_seconds must be at least 1")
+
+    @property
+    def effective_password(self) -> str:
+        return self.access_password if self.access_password is not None else self.magic_token
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +72,25 @@ class SessionGrant:
 @dataclass(frozen=True, slots=True)
 class AuthRejected:
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class AuthThrottled:
+    retry_after_seconds: int
+    reason: str = "too_many_login_attempts"
+
+
+def extract_credential_candidate(raw_input: str) -> tuple[str, bool]:
+    """Parse raw login input into (candidate_secret, is_magic_url)."""
+    stripped = raw_input.strip()
+    if not stripped:
+        return ("", False)
+    parsed = urlsplit(stripped)
+    if parsed.query:
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+            if key == "token":
+                return (value, True)
+    return (stripped, False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,16 +118,11 @@ class AccessGate:
         self._policy = policy
         self._clock = clock
         self._session_timestamps: dict[SessionId, deque[float]] = defaultdict(deque)
+        self._login_failures: dict[str, deque[float]] = {}
         self._budget_day: date = clock().date()
         self._daily_count: int = 0
 
-    def exchange_magic_link(self, candidate_token: str) -> SessionGrant | AuthRejected:
-        """Verify ?token= via constant-time compare and mint a signed HttpOnly session cookie."""
-        if not hmac.compare_digest(
-            candidate_token.encode("utf-8"), self._policy.magic_token.encode("utf-8")
-        ):
-            return AuthRejected(reason="invalid_magic_token")
-
+    def _mint_session_grant(self) -> SessionGrant:
         now = self._clock()
         expires = now + timedelta(seconds=self._policy.session_ttl_seconds)
         session_id = SessionId(f"demo_{secrets.token_urlsafe(12)}")
@@ -104,6 +134,66 @@ class AccessGate:
             identity=AuthIdentity(session_id=session_id, issued_at=now, expires_at=expires),
             signed_cookie_value=f"{payload}.{sig}",
         )
+
+    def _prune_login_failures(self, cutoff: float) -> None:
+        for key in list(self._login_failures):
+            window = self._login_failures[key]
+            while window and window[0] <= cutoff:
+                window.popleft()
+            if not window:
+                del self._login_failures[key]
+
+    def exchange_magic_link(self, candidate_token: str) -> SessionGrant | AuthRejected:
+        """Verify ?token= via constant-time compare and mint a signed HttpOnly session cookie."""
+        if not hmac.compare_digest(
+            candidate_token.encode("utf-8"), self._policy.magic_token.encode("utf-8")
+        ):
+            return AuthRejected(reason="invalid_magic_token")
+        return self._mint_session_grant()
+
+    def exchange_login_credential(
+        self,
+        raw_input: str,
+        *,
+        client_key: str,
+    ) -> SessionGrant | AuthRejected | AuthThrottled:
+        """Verify a shared password or pasted Magic Link with per-client failure throttling."""
+        now_ts = self._clock().timestamp()
+        window_seconds = self._policy.login_failure_window_seconds
+        cutoff = now_ts - window_seconds
+        if len(self._login_failures) > 4096:
+            self._prune_login_failures(cutoff)
+
+        window = self._login_failures.get(client_key)
+        if window is not None:
+            while window and window[0] <= cutoff:
+                window.popleft()
+            if not window:
+                self._login_failures.pop(client_key, None)
+                window = None
+
+        if window is not None and len(window) >= self._policy.login_max_failures:
+            retry_after = max(1, int(window[0] + window_seconds - now_ts))
+            return AuthThrottled(retry_after_seconds=retry_after)
+
+        candidate, is_magic_url = extract_credential_candidate(raw_input)
+        candidate_bytes = candidate.encode("utf-8")
+        matches_magic = hmac.compare_digest(
+            candidate_bytes, self._policy.magic_token.encode("utf-8")
+        )
+        matches_password = hmac.compare_digest(
+            candidate_bytes, self._policy.effective_password.encode("utf-8")
+        )
+
+        if candidate and (matches_magic or (not is_magic_url and matches_password)):
+            self._login_failures.pop(client_key, None)
+            return self._mint_session_grant()
+
+        if window is None:
+            window = deque()
+            self._login_failures[client_key] = window
+        window.append(now_ts)
+        return AuthRejected(reason="invalid_credentials")
 
     def verify_cookie(self, cookie_value: str | None) -> AuthIdentity | AuthRejected:
         """Parse and validate HMAC signature and expiry on rag_demo_session cookie."""

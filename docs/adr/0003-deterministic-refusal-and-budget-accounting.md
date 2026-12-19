@@ -15,7 +15,9 @@ Out-of-domain or unsupported queries are the primary source of RAG hallucination
    - When cross-encoder reranking returns scores under `enforce_refusal_gate=True`, a second-stage deterministic post-rerank gate requires `max_rerank_score >= thresholds.min_rerank_score` (`0.05`); queries below this floor short-circuit with `RefusalReason.LOW_RERANK_SCORE` before adjacent-page expansion, query-time VLM reading, and LLM generation.
    - Queries below threshold short-circuit immediately with `RefusedOutcome` and `0` LLM generation calls.
 2. Count refused turns against the per-session sliding window (15 req / 10 min) and global daily cap (150 req / day) in `AccessGate.authorize_turn`.
-3. Enforce Magic Link authentication (`?token=<MAGIC_TOKEN>` -> `HttpOnly` HMAC-signed `rag_demo_session` cookie) at the FastAPI middleware layer, stripping any client-supplied `X-Authenticated-User` header before injecting the verified identity for Chainlit.
+3. Enforce session authentication at the FastAPI middleware layer (`MagicLinkAuthMiddleware` + `AccessGate`), stripping any client-supplied `X-Authenticated-User` header before injecting the verified identity for Chainlit (`@cl.header_auth_callback`). Two parallel entry flows mint the same `HttpOnly` HMAC-signed `rag_demo_session` cookie:
+   - Single-click Magic Link exchange (`?token=<MAGIC_TOKEN>` on `GET`) redirects to the token-free URL.
+   - Browser `GET` requests without a session cookie (`Accept: text/html`) redirect to `/login`, where a user can submit the shared access password or paste a Magic Link. `AccessGate.exchange_login_credential` enforces per-client failed-attempt throttling (`429` with `Retry-After`), and `POST /logout` clears session cookies. Non-HTML API clients keep receiving `401` JSON and WebSocket clients close with `1008`.
 
 ## Consequences
 

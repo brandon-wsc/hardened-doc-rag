@@ -128,14 +128,24 @@ def _sample_chunk() -> ScoredChunk:
     )
 
 
-def _make_test_gate(*, per_session_limit: int = 15, daily_budget: int = 150) -> AccessGate:
+def _make_test_gate(
+    *,
+    per_session_limit: int = 15,
+    daily_budget: int = 150,
+    access_password: str | None = None,
+    login_max_failures: int = 5,
+    login_failure_window_seconds: int = 300,
+) -> AccessGate:
     fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
     return AccessGate(
         AccessPolicy(
             magic_token=TEST_MAGIC_TOKEN,
             hmac_secret=TEST_HMAC_SECRET,
+            access_password=access_password,
             per_session_limit=per_session_limit,
             daily_global_budget=daily_budget,
+            login_max_failures=login_max_failures,
+            login_failure_window_seconds=login_failure_window_seconds,
         ),
         clock=lambda: fixed_now,
     )
@@ -377,6 +387,133 @@ class TestMagicLinkAndWebApi:
         )
         assert err_name == "error"
         assert err_data["attempts_used"] == 3
+
+    def test_browser_html_redirects_to_login_while_api_returns_401(self) -> None:
+        chunk = _sample_chunk()
+        evidence = GroundedEvidence(
+            query="q",
+            chunks=(chunk,),
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        engine = QueryEngine(cast(Corpus, _FakeCorpus(evidence)), _ScriptedProvider([]))
+        app = create_app(engine=engine, gate=_make_test_gate())
+
+        with TestClient(app) as client:
+            browser_resp = client.get(
+                "/api/me?foo=1",
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                follow_redirects=False,
+            )
+            assert browser_resp.status_code == 303
+            assert browser_resp.headers["location"] == "/login?next=%2Fapi%2Fme%3Ffoo%3D1"
+
+            root_browser = client.get(
+                "/",
+                headers={"Accept": "text/html"},
+                follow_redirects=False,
+            )
+            assert root_browser.status_code == 303
+            assert root_browser.headers["location"] == "/login"
+
+            api_resp = client.get(
+                "/api/me",
+                headers={"Accept": "*/*"},
+                follow_redirects=False,
+            )
+            assert api_resp.status_code == 401
+            assert api_resp.json()["detail"] == "missing_session_cookie"
+
+    def test_login_form_password_magic_link_throttling_and_logout(self) -> None:
+        chunk = _sample_chunk()
+        evidence = GroundedEvidence(
+            query="q",
+            chunks=(chunk,),
+            max_dense_similarity=0.82,
+            max_bm25_score=0.45,
+            top_rrf_score=0.032,
+            thresholds=RelevanceThresholds(),
+        )
+        engine = QueryEngine(cast(Corpus, _FakeCorpus(evidence)), _ScriptedProvider([]))
+        app = create_app(
+            engine=engine,
+            gate=_make_test_gate(
+                access_password="demo-password-99",
+                login_max_failures=2,
+                login_failure_window_seconds=120,
+            ),
+        )
+
+        with TestClient(app) as client:
+            login_get = client.get("/login?next=/api/me")
+            assert login_get.status_code == 200
+            assert login_get.headers["cache-control"] == "no-store"
+            assert 'name="credential"' in login_get.text
+            assert 'value="/api/me"' in login_get.text
+
+            bad_1 = client.post(
+                "/login",
+                data={"credential": "wrong-pass", "next": "/api/me"},
+                follow_redirects=False,
+            )
+            assert bad_1.status_code == 401
+            assert bad_1.headers["cache-control"] == "no-store"
+
+            bad_2 = client.post(
+                "/login",
+                data={"credential": "wrong-pass-2", "next": "/api/me"},
+                follow_redirects=False,
+            )
+            assert bad_2.status_code == 401
+
+            throttled = client.post(
+                "/login",
+                data={"credential": "demo-password-99", "next": "/api/me"},
+                follow_redirects=False,
+            )
+            assert throttled.status_code == 429
+            assert throttled.headers["retry-after"] == "120"
+            assert throttled.headers["cache-control"] == "no-store"
+
+        fresh_app = create_app(
+            engine=engine,
+            gate=_make_test_gate(access_password="demo-password-99"),
+        )
+        with TestClient(fresh_app) as client:
+            ok_pass = client.post(
+                "/login",
+                data={"credential": "demo-password-99", "next": "//evil.com/steal"},
+                follow_redirects=False,
+            )
+            assert ok_pass.status_code == 303
+            assert ok_pass.headers["location"] == "/"
+            assert COOKIE_NAME in ok_pass.headers["set-cookie"]
+            assert "HttpOnly" in ok_pass.headers["set-cookie"]
+
+            already_authed = client.get("/login?next=/api/me", follow_redirects=False)
+            assert already_authed.status_code == 303
+            assert already_authed.headers["location"] == "/api/me"
+
+            logout_resp = client.post("/logout", follow_redirects=False)
+            assert logout_resp.status_code == 303
+            assert logout_resp.headers["location"] == "/login"
+            set_cookies = logout_resp.headers.get_list("set-cookie")
+            assert any(COOKIE_NAME in c and "Max-Age=0" in c for c in set_cookies)
+            assert any("access_token" in c and "Max-Age=0" in c for c in set_cookies)
+
+            magic_post = client.post(
+                "/login",
+                data={
+                    "credential": f"https://demo.example.com/chat?token={TEST_MAGIC_TOKEN}",
+                    "next": "/api/me",
+                },
+                follow_redirects=False,
+            )
+            assert magic_post.status_code == 303
+            assert magic_post.headers["location"] == "/api/me"
+            assert client.get("/api/me").status_code == 200
 
 
 class TestChainlitUiHelpers:

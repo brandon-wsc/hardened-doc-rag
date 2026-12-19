@@ -6,6 +6,7 @@ WebSocket connections receive the same stripped/verified authentication boundary
 
 from __future__ import annotations
 
+import html
 import importlib
 import json
 import pathlib
@@ -13,10 +14,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qs, parse_qsl, urlencode
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel, Field, field_validator
 from starlette.requests import cookie_parser
@@ -28,7 +35,9 @@ from hardened_doc_rag.access import (
     AccessGate,
     AccessPolicy,
     AuthRejected,
+    AuthThrottled,
     QuotaRejected,
+    SessionGrant,
 )
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus
@@ -68,8 +77,9 @@ __all__ = [
     "set_active_runtime",
 ]
 
-PUBLIC_PATHS = frozenset({"/healthz"})
+PUBLIC_PATHS = frozenset({"/healthz", "/login"})
 _AUTH_HEADER_BYTES = AUTH_HEADER.encode("latin-1")
+_MAX_LOGIN_BODY_BYTES = 8192
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +203,26 @@ def _is_forwarded_https(headers: list[tuple[bytes, bytes]]) -> bool:
     return False
 
 
+def _prefers_html(headers: list[tuple[bytes, bytes]]) -> bool:
+    return any(key.lower() == b"accept" and b"text/html" in value.lower() for key, value in headers)
+
+
+def _set_session_cookie(response: Response, *, grant: SessionGrant, secure: bool) -> None:
+    max_age = max(
+        1,
+        int((grant.identity.expires_at - grant.identity.issued_at).total_seconds()),
+    )
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=grant.signed_cookie_value,
+        max_age=max_age,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        path="/",
+    )
+
+
 def _sanitize_redirect_path(raw_path: str) -> str:
     if (
         not raw_path.startswith("/")
@@ -203,6 +233,68 @@ def _sanitize_redirect_path(raw_path: str) -> str:
     ):
         return "/"
     return raw_path
+
+
+def _resolve_next_path(raw_next: str | None, *, default_path: str) -> str:
+    if not raw_next:
+        return default_path
+    sanitized = _sanitize_redirect_path(raw_next)
+    if sanitized == "/" and raw_next != "/":
+        return default_path
+    if sanitized == "/login" or sanitized.startswith("/login?"):
+        return default_path
+    return sanitized
+
+
+def _build_login_redirect_url(scope: Scope) -> str:
+    raw_path = str(scope.get("path", "/"))
+    raw_query = scope.get("query_string", b"").decode("latin-1")
+    candidate = f"{raw_path}?{raw_query}" if raw_query else raw_path
+    next_target = _sanitize_redirect_path(candidate)
+    if next_target == "/":
+        return "/login"
+    return f"/login?{urlencode({'next': next_target})}"
+
+
+def _render_login_html(*, next_path: str, error_message: str | None = None) -> str:
+    escaped_next = html.escape(next_path, quote=True)
+    error_block = (
+        f'<p class="error" role="alert">{html.escape(error_message, quote=True)}</p>'
+        if error_message
+        else ""
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in - hardened-doc-rag</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 1rem; }}
+  main {{ width: 100%; max-width: 24rem; background: #1e293b; border: 1px solid #334155; border-radius: 0.75rem; padding: 1.75rem; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35); }}
+  h1 {{ margin: 0 0 0.5rem; font-size: 1.25rem; }}
+  p {{ margin: 0 0 1rem; color: #94a3b8; font-size: 0.9rem; line-height: 1.45; }}
+  label {{ display: block; font-size: 0.85rem; margin-bottom: 0.4rem; color: #cbd5e1; }}
+  input[type="password"] {{ width: 100%; box-sizing: border-box; padding: 0.65rem 0.75rem; border-radius: 0.5rem; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.95rem; margin-bottom: 1rem; }}
+  button {{ width: 100%; padding: 0.7rem 1rem; border: 0; border-radius: 0.5rem; background: #2563eb; color: #ffffff; font-size: 0.95rem; font-weight: 600; cursor: pointer; }}
+  button:hover {{ background: #1d4ed8; }}
+  .error {{ background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(248, 113, 113, 0.45); color: #fecaca; padding: 0.6rem 0.75rem; border-radius: 0.5rem; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>Sign in</h1>
+  <p>Enter the shared access password or paste a Magic Link to open the demo.</p>
+  {error_block}
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{escaped_next}">
+    <label for="credential">Password or Magic Link</label>
+    <input id="credential" type="password" name="credential" autocomplete="current-password" required autofocus>
+    <button type="submit">Continue</button>
+  </form>
+</main>
+</body>
+</html>"""
 
 
 def _extract_token_and_clean_url(scope: Scope) -> tuple[str | None, str]:
@@ -269,11 +361,9 @@ class MagicLinkAuthMiddleware:
         cookie_val = _extract_cookie(sanitized_headers, COOKIE_NAME)
         verified = self._gate.verify_cookie(cookie_val)
         if isinstance(verified, AuthRejected):
-            if scope_type == "http":
-                resp = JSONResponse({"detail": verified.reason}, status_code=401)
-                await resp(scope, receive, send)
-            else:
-                await send({"type": "websocket.close", "code": 1008})
+            await self._reject_unauthenticated(
+                scope, receive, send, verified=verified, headers=sanitized_headers
+            )
             return
 
         scope["headers"] = [
@@ -283,6 +373,26 @@ class MagicLinkAuthMiddleware:
         state = scope.setdefault("state", {})
         state["auth_identity"] = verified
         await self._app(scope, receive, send)
+
+    async def _reject_unauthenticated(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        *,
+        verified: AuthRejected,
+        headers: list[tuple[bytes, bytes]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if scope.get("method") == "GET" and _prefers_html(headers):
+            resp: Response = RedirectResponse(
+                url=_build_login_redirect_url(scope), status_code=303
+            )
+        else:
+            resp = JSONResponse({"detail": verified.reason}, status_code=401)
+        await resp(scope, receive, send)
 
     async def _handle_magic_exchange(
         self,
@@ -301,20 +411,8 @@ class MagicLinkAuthMiddleware:
         is_https = scope.get("scheme") == "https" or _is_forwarded_https(
             list(scope.get("headers", []))
         )
-        max_age = max(
-            1,
-            int((grant.identity.expires_at - grant.identity.issued_at).total_seconds()),
-        )
         redirect = RedirectResponse(url=clean_url, status_code=303)
-        redirect.set_cookie(
-            key=COOKIE_NAME,
-            value=grant.signed_cookie_value,
-            max_age=max_age,
-            httponly=True,
-            secure=self._secure_cookies or is_https,
-            samesite="lax",
-            path="/",
-        )
+        _set_session_cookie(redirect, grant=grant, secure=self._secure_cookies or is_https)
         await redirect(scope, receive, send)
 
 
@@ -353,6 +451,85 @@ async def _stream_query_sse(
         )
 
 
+def _register_auth_routes(
+    app: FastAPI,
+    *,
+    gate: AccessGate,
+    mount_ui: bool,
+    secure_cookies: bool,
+) -> None:
+    default_next = "/chat" if mount_ui else "/"
+
+    @app.get("/login", response_model=None)
+    async def login_page(request: Request) -> Response:
+        next_path = _resolve_next_path(request.query_params.get("next"), default_path=default_next)
+        verified = gate.verify_cookie(request.cookies.get(COOKIE_NAME))
+        if not isinstance(verified, AuthRejected):
+            return RedirectResponse(url=next_path, status_code=303)
+        return HTMLResponse(
+            _render_login_html(next_path=next_path),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/login", response_model=None)
+    async def login_submit(request: Request) -> Response:
+        body = await request.body()
+        if len(body) > _MAX_LOGIN_BODY_BYTES:
+            return HTMLResponse(
+                _render_login_html(
+                    next_path=default_next,
+                    error_message="Login request is too large.",
+                ),
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        credential = (form.get("credential") or [""])[0]
+        raw_next = (form.get("next") or [""])[0]
+        next_path = _resolve_next_path(raw_next, default_path=default_next)
+        client_key = request.client.host if request.client else "unknown"
+
+        result = gate.exchange_login_credential(credential, client_key=client_key)
+        if isinstance(result, AuthThrottled):
+            return HTMLResponse(
+                _render_login_html(
+                    next_path=next_path,
+                    error_message=(
+                        f"Too many failed attempts. Try again in {result.retry_after_seconds}s."
+                    ),
+                ),
+                status_code=429,
+                headers={
+                    "Retry-After": str(result.retry_after_seconds),
+                    "Cache-Control": "no-store",
+                },
+            )
+        if isinstance(result, AuthRejected):
+            return HTMLResponse(
+                _render_login_html(
+                    next_path=next_path,
+                    error_message="Invalid password or Magic Link.",
+                ),
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        is_https = request.url.scheme == "https" or _is_forwarded_https(
+            list(request.scope.get("headers", []))
+        )
+        redirect = RedirectResponse(url=next_path, status_code=303)
+        _set_session_cookie(redirect, grant=result, secure=secure_cookies or is_https)
+        return redirect
+
+    @app.post("/logout")
+    async def logout(request: Request) -> RedirectResponse:
+        _get_auth_identity(request)
+        redirect = RedirectResponse(url="/login", status_code=303)
+        redirect.delete_cookie(key=COOKIE_NAME, path="/")
+        redirect.delete_cookie(key="access_token", path="/")
+        return redirect
+
+
 def create_app(
     *,
     engine: QueryEngine | None = None,
@@ -368,9 +545,12 @@ def create_app(
         AccessPolicy(
             magic_token=cfg.magic_token,
             hmac_secret=cfg.session_secret,
+            access_password=cfg.access_password,
             per_session_limit=cfg.per_session_limit,
             window_seconds=cfg.per_session_window_seconds,
             daily_global_budget=cfg.daily_global_budget,
+            login_max_failures=cfg.login_max_failures,
+            login_failure_window_seconds=cfg.login_failure_window_seconds,
         )
     )
 
@@ -429,6 +609,13 @@ def create_app(
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    _register_auth_routes(
+        app,
+        gate=resolved_gate,
+        mount_ui=mount_ui,
+        secure_cookies=secure_cookies,
+    )
 
     @app.get("/api/me")
     async def me(request: Request) -> dict[str, str]:
