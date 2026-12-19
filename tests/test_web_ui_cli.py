@@ -32,7 +32,7 @@ from hardened_doc_rag.chainlit_ui import (
     resolve_selected_domain,
 )
 from hardened_doc_rag.cli import app as cli_app
-from hardened_doc_rag.cli import load_pdf_sources
+from hardened_doc_rag.cli import discover_pdf_paths, iter_pdf_sources, load_pdf_sources
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import Corpus, ParserUnavailableError
 from hardened_doc_rag.query_engine import QueryEngine
@@ -843,22 +843,36 @@ class TestCliHelpers:
         captured: dict[str, Any] = {}
 
         async def _fake_run_ingest(
-            sources: list[Any],
+            sources: Any,
             *,
             profile: ProfileName,
             force: bool,
             parse_cache_dir: pathlib.Path | None,
             enable_vlm: bool,
             allow_fallback_parser: bool = False,
+            total_documents: int | None = None,
+            continue_on_error: bool = True,
+            on_progress: Any = None,
             settings: AppSettings,
         ) -> dict[str, Any]:
-            _ = (sources, profile, force, parse_cache_dir, enable_vlm, settings)
+            _ = (
+                list(sources),
+                profile,
+                force,
+                parse_cache_dir,
+                enable_vlm,
+                total_documents,
+                continue_on_error,
+                on_progress,
+                settings,
+            )
             captured["allow_fallback_parser"] = allow_fallback_parser
             return {
                 "profile": profile.value,
                 "total_documents": 1,
                 "total_indexed_pages": 2,
                 "total_quarantined_pages": 0,
+                "total_failed_documents": 0,
                 "parser_breakdown": {"pymupdf_pdfplumber": 2},
                 "documents": [
                     {
@@ -892,6 +906,129 @@ class TestCliHelpers:
         failed = runner.invoke(cli_app, ["ingest", str(pdf_path)])
         assert failed.exit_code == 1
         assert "Docling is not installed." in failed.output
+
+    def test_discover_pdf_paths_recursive_and_skips_dotfiles(self, tmp_path: pathlib.Path) -> None:
+        (tmp_path / "top.pdf").write_bytes(b"%PDF-top")
+        (tmp_path / ".hidden.pdf").write_bytes(b"%PDF-hidden")
+        nested = tmp_path / "sub" / "deep"
+        nested.mkdir(parents=True)
+        (nested / "nested.pdf").write_bytes(b"%PDF-nested")
+        hidden_dir = tmp_path / ".cache"
+        hidden_dir.mkdir()
+        (hidden_dir / "ignored.pdf").write_bytes(b"%PDF-ignored")
+
+        recursive_paths = discover_pdf_paths(tmp_path, recursive=True)
+        assert [p.name for p in recursive_paths] == ["nested.pdf", "top.pdf"]
+
+        flat_paths = discover_pdf_paths(tmp_path, recursive=False)
+        assert [p.name for p in flat_paths] == ["top.pdf"]
+
+    def test_iter_pdf_sources_reads_lazily_one_file_at_a_time(self, tmp_path: pathlib.Path) -> None:
+        pdf_a = tmp_path / "a.pdf"
+        pdf_b = tmp_path / "b.pdf"
+        pdf_a.write_bytes(b"%PDF-a")
+        pdf_b.write_bytes(b"%PDF-b")
+
+        it = iter_pdf_sources([pdf_a, pdf_b], domain="finance")
+        first = next(it)
+        assert first.doc_id == DocId("a")
+        assert first.raw_bytes == b"%PDF-a"
+
+        # Mutate second file after first yield to prove it was not eagerly read up front
+        pdf_b.write_bytes(b"%PDF-b-updated")
+        second = next(it)
+        assert second.doc_id == DocId("b")
+        assert second.raw_bytes == b"%PDF-b-updated"
+
+    def test_cli_ingest_writes_failures_manifest_and_emits_progress_to_stderr(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        nested = tmp_path / "pdfs" / "batch1"
+        nested.mkdir(parents=True)
+        (nested / "ok.pdf").write_bytes(b"%PDF-ok")
+        (nested / "bad.pdf").write_bytes(b"%PDF-bad")
+        failures_file = tmp_path / "out" / "failures.jsonl"
+        captured: dict[str, Any] = {}
+
+        async def _fake_run_ingest(
+            sources: Any,
+            *,
+            profile: ProfileName,
+            force: bool,
+            parse_cache_dir: pathlib.Path | None,
+            enable_vlm: bool,
+            allow_fallback_parser: bool = False,
+            total_documents: int | None = None,
+            continue_on_error: bool = True,
+            on_progress: Any = None,
+            settings: AppSettings,
+        ) -> dict[str, Any]:
+            _ = (profile, force, parse_cache_dir, enable_vlm, allow_fallback_parser, settings)
+            captured["is_iterator"] = not isinstance(sources, list)
+            captured["total_documents"] = total_documents
+            captured["continue_on_error"] = continue_on_error
+            doc_ids = [str(src.doc_id) for src in sources]
+            captured["doc_ids"] = doc_ids
+            if on_progress is not None:
+                on_progress("[1/2] bad failed (ProviderError: 503)")
+                on_progress("[2/2] ok indexed=1 quarantined=0")
+            return {
+                "profile": profile.value,
+                "total_documents": 2,
+                "total_indexed_pages": 1,
+                "total_quarantined_pages": 0,
+                "total_failed_documents": 1,
+                "parser_breakdown": {"docling": 1},
+                "documents": [
+                    {
+                        "doc_id": "bad",
+                        "indexed_pages": 0,
+                        "quarantined_pages": 0,
+                        "skipped_idempotent": False,
+                        "quarantine_breakdown": {},
+                        "parser_breakdown": {},
+                        "error": "ProviderError: 503",
+                    },
+                    {
+                        "doc_id": "ok",
+                        "indexed_pages": 1,
+                        "quarantined_pages": 0,
+                        "skipped_idempotent": False,
+                        "quarantine_breakdown": {},
+                        "parser_breakdown": {"docling": 1},
+                    },
+                ],
+            }
+
+        monkeypatch.setattr(cli_module, "_run_ingest", _fake_run_ingest)
+        runner = CliRunner()
+        result = runner.invoke(
+            cli_app,
+            [
+                "ingest",
+                str(tmp_path / "pdfs"),
+                "--domain",
+                "legal",
+                "--failures-output",
+                str(failures_file),
+            ],
+        )
+
+        assert result.exit_code == 0
+        assert captured["is_iterator"] is True
+        assert captured["total_documents"] == 2
+        assert captured["continue_on_error"] is True
+        assert captured["doc_ids"] == ["bad", "ok"]
+        assert "[1/2] bad failed (ProviderError: 503)" in result.stderr
+        assert "[2/2] ok indexed=1 quarantined=0" in result.stderr
+
+        lines = failures_file.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 1
+        assert json.loads(lines[0]) == {
+            "doc_id": "bad",
+            "domain": "legal",
+            "error": "ProviderError: 503",
+        }
 
 
 class TestDeploymentRuntimeReadiness:

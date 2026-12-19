@@ -15,8 +15,9 @@ import logging
 import os
 import re
 import struct
+import time
 from collections import Counter
-from collections.abc import Callable, Container, Sequence
+from collections.abc import Callable, Container, Iterable, Sequence, Sized
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -330,6 +331,7 @@ class DocumentIngestStatus:
     chunks_written: int
     quarantine_breakdown: dict[QuarantineReason, int]
     parser_breakdown: dict[str, int] = field(default_factory=dict)
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +346,10 @@ class IngestReport:
     @property
     def total_quarantined_pages(self) -> int:
         return sum(d.quarantined_pages for d in self.documents)
+
+    @property
+    def failed_documents(self) -> int:
+        return sum(1 for d in self.documents if d.error is not None)
 
     @property
     def parser_breakdown(self) -> dict[str, int]:
@@ -1420,6 +1426,47 @@ class _DomainDedupIndex:
                 self.lsh.remove(staging_key)
 
 
+def _format_duration(seconds: float) -> str:
+    total_sec = max(0, int(round(seconds)))
+    hours, rem = divmod(total_sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def _format_ingest_progress(
+    *,
+    done: int,
+    total: int | None,
+    status: DocumentIngestStatus,
+    indexed_total: int,
+    quarantined_total: int,
+    skipped_total: int,
+    failed_total: int,
+    elapsed_seconds: float,
+) -> str:
+    counter = f"[{done}/{total}]" if total is not None else f"[{done}]"
+    if status.error is not None:
+        doc_state = f"failed ({status.error})"
+    elif status.skipped_idempotent:
+        doc_state = "skipped"
+    else:
+        doc_state = f"indexed={status.indexed_pages} quarantined={status.quarantined_pages}"
+    eta_part = ""
+    if total is not None and done > 0:
+        eta_seconds = (elapsed_seconds / done) * max(0, total - done)
+        eta_part = f" eta={_format_duration(eta_seconds)}"
+    return (
+        f"{counter} {status.doc_id} {doc_state} | "
+        f"totals: indexed={indexed_total} quarantined={quarantined_total} "
+        f"skipped={skipped_total} failed={failed_total} | "
+        f"elapsed={_format_duration(elapsed_seconds)}{eta_part}"
+    )
+
+
 class Corpus:
     """Single owner of doc_staging, document_chunks, ingestion invariants, and hybrid retrieval."""
 
@@ -1519,18 +1566,64 @@ class Corpus:
 
     async def ingest(
         self,
-        sources: Sequence[PdfSource],
+        sources: Iterable[PdfSource],
         *,
         force_reingest: bool = False,
+        continue_on_error: bool = False,
         on_progress: Callable[[str], None] | None = None,
+        total_documents: int | None = None,
     ) -> IngestReport:
         """Parse, validate, quarantine, deduplicate, table-chunk, embed, and index PDFs."""
+        resolved_total = (
+            total_documents
+            if total_documents is not None
+            else (len(sources) if isinstance(sources, Sized) else None)
+        )
         statuses: list[DocumentIngestStatus] = []
-        for source in sources:
-            if on_progress:
-                on_progress(f"Ingesting {source.doc_id} ({self._profile.name.value})")
-            status = await self._ingest_single(source, force_reingest=force_reingest)
+        indexed_total = 0
+        quarantined_total = 0
+        skipped_total = 0
+        failed_total = 0
+        started_at = time.monotonic()
+
+        for done, source in enumerate(sources, start=1):
+            try:
+                status = await self._ingest_single(source, force_reingest=force_reingest)
+            except ParserUnavailableError:
+                raise
+            except Exception as exc:
+                if not continue_on_error:
+                    raise
+                status = DocumentIngestStatus(
+                    doc_id=source.doc_id,
+                    file_sha256=Sha256Hex(""),
+                    skipped_idempotent=False,
+                    indexed_pages=0,
+                    quarantined_pages=0,
+                    chunks_written=0,
+                    quarantine_breakdown={},
+                    error=f"{type(exc).__name__}: {exc}",
+                )
             statuses.append(status)
+            indexed_total += status.indexed_pages
+            quarantined_total += status.quarantined_pages
+            if status.skipped_idempotent:
+                skipped_total += 1
+            if status.error is not None:
+                failed_total += 1
+            if on_progress is not None:
+                on_progress(
+                    _format_ingest_progress(
+                        done=done,
+                        total=resolved_total,
+                        status=status,
+                        indexed_total=indexed_total,
+                        quarantined_total=quarantined_total,
+                        skipped_total=skipped_total,
+                        failed_total=failed_total,
+                        elapsed_seconds=time.monotonic() - started_at,
+                    )
+                )
         return IngestReport(profile=self._profile.name, documents=tuple(statuses))
 
     async def _ingest_single(

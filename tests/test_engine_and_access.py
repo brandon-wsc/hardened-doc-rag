@@ -2127,3 +2127,90 @@ class TestAdjacentPageExpansion:
         assert [c.content for c in decision.chunks] == ["p3-main", "p2-pool"]
         assert len(pool.captured_sql) == 3
         assert pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"
+
+
+class TestOpenAIProviderEmbedRetries:
+    async def test_embed_retries_transient_429_and_503_respecting_retry_after(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = OpenAIModelProvider(
+            api_key="sk-test",
+            base_url="https://api.example.com/v1",
+            llm_model="gpt-4o-mini",
+            embedding_model="text-embedding-3-small",
+            dimensions=3,
+            embed_max_retries=4,
+            embed_retry_base_seconds=0.5,
+        )
+        sibling = provider.with_model("gpt-4o")
+        assert sibling._embed_max_retries == 4
+        assert sibling._embed_retry_base_seconds == 0.5
+
+        req = httpx.Request("POST", "https://api.example.com/v1/embeddings")
+        resp_429 = httpx.Response(429, headers={"Retry-After": "1.25"}, request=req)
+        resp_503 = httpx.Response(503, request=req)
+        ok_resp = SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[0.1, 0.2, 0.3])])
+
+        attempts = 0
+
+        async def _fake_create(**kwargs: Any) -> Any:
+            nonlocal attempts
+            _ = kwargs
+            attempts += 1
+            if attempts == 1:
+                raise RateLimitError("rate limited", response=cast(Any, resp_429), body=None)
+            if attempts == 2:
+                raise APIStatusError("service unavailable", response=cast(Any, resp_503), body=None)
+            return ok_resp
+
+        sleeps: list[float] = []
+
+        async def _fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr(provider._embed_client.embeddings, "create", _fake_create)
+        monkeypatch.setattr("hardened_doc_rag.providers.asyncio.sleep", _fake_sleep)
+
+        vectors = await provider.embed(["quarterly revenue"], purpose="document")
+
+        assert vectors == [(0.1, 0.2, 0.3)]
+        assert attempts == 3
+        assert sleeps == [1.25, 1.0]
+
+    async def test_embed_fails_immediately_on_non_retryable_400(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = OpenAIModelProvider(
+            api_key="sk-test",
+            base_url="https://api.example.com/v1",
+            llm_model="gpt-4o-mini",
+            embedding_model="text-embedding-3-small",
+            dimensions=3,
+            embed_max_retries=4,
+            embed_retry_base_seconds=0.5,
+        )
+        req = httpx.Request("POST", "https://api.example.com/v1/embeddings")
+        resp_400 = httpx.Response(400, request=req)
+        attempts = 0
+
+        async def _fake_create(**kwargs: Any) -> Any:
+            nonlocal attempts
+            _ = kwargs
+            attempts += 1
+            raise APIStatusError("bad request", response=cast(Any, resp_400), body=None)
+
+        sleeps: list[float] = []
+
+        async def _fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr(provider._embed_client.embeddings, "create", _fake_create)
+        monkeypatch.setattr("hardened_doc_rag.providers.asyncio.sleep", _fake_sleep)
+
+        with pytest.raises(ProviderError) as exc_info:
+            await provider.embed(["invalid input"], purpose="document")
+
+        assert exc_info.value.kind == ProviderErrorKind.CLIENT_REJECTED
+        assert exc_info.value.retryable is False
+        assert attempts == 1
+        assert sleeps == []

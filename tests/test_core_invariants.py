@@ -1159,3 +1159,94 @@ class TestDoclingExtractorAndParseCacheHardening:
         assert report.documents[0].parser_breakdown == {"docling": 1, "docling+vlm": 1}
         assert report.documents[1].parser_breakdown == {"docling": 1}
         assert report.parser_breakdown == {"docling": 2, "docling+vlm": 1}
+
+
+class TestStreamingIngestIsolationAndProgress:
+    async def test_ingest_streams_generator_isolates_doc_errors_and_emits_progress(self) -> None:
+        pool = _InMemoryStagingPool()
+        pages_by_doc: dict[str, list[ExtractedRawPage]] = {
+            "doc_ok_1": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Quarterly revenue report detailing cloud growth across enterprise accounts.",
+                    parser_used="docling",
+                )
+            ],
+            "doc_boom": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Balance sheet overview covering cash equivalents and short-term debt.",
+                    parser_used="docling",
+                )
+            ],
+            "doc_ok_2": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown="Cash flow summary describing capital expenditures and free cash flow.",
+                    parser_used="docling",
+                )
+            ],
+        }
+
+        class _FlakyEmbedProvider(_FakeEmbedProvider):
+            async def embed(self, texts: Sequence[str], *, purpose: EmbedPurpose) -> list[Vector]:
+                if any("Balance sheet" in t for t in texts):
+                    raise RuntimeError("transient embedding failure")
+                return await super().embed(texts, purpose=purpose)
+
+        corpus = Corpus(pool, _FlakyEmbedProvider(), extractor=_MapPdfExtractor(pages_by_doc))
+        yielded: list[str] = []
+
+        def _gen_sources() -> Any:
+            for doc_id, raw in (
+                ("doc_ok_1", b"%PDF-ok-1"),
+                ("doc_boom", b"%PDF-boom"),
+                ("doc_ok_2", b"%PDF-ok-2"),
+            ):
+                yielded.append(doc_id)
+                yield PdfSource(doc_id=DocId(doc_id), domain=DomainId("finance"), raw_bytes=raw)
+
+        progress_lines: list[str] = []
+        report = await corpus.ingest(
+            _gen_sources(),
+            continue_on_error=True,
+            total_documents=3,
+            on_progress=progress_lines.append,
+        )
+
+        assert yielded == ["doc_ok_1", "doc_boom", "doc_ok_2"]
+        assert len(report.documents) == 3
+        assert report.total_indexed_pages == 2
+        assert report.failed_documents == 1
+        assert report.documents[0].error is None
+        assert report.documents[1].error == "RuntimeError: transient embedding failure"
+        assert report.documents[2].error is None
+        assert len(progress_lines) == 3
+        assert progress_lines[0].startswith("[1/3] doc_ok_1 indexed=1 quarantined=0")
+        assert "eta=" in progress_lines[0]
+        assert "[2/3] doc_boom failed (RuntimeError: transient embedding failure)" in progress_lines[1]
+        assert "failed=1" in progress_lines[2]
+
+        # Without total_documents on a generator, progress uses [done] without eta=
+        progress_no_total: list[str] = []
+        single_gen = (
+            PdfSource(doc_id=DocId("doc_ok_1"), domain=DomainId("finance"), raw_bytes=b"%PDF-ok-1")
+            for _ in range(1)
+        )
+        skipped_report = await corpus.ingest(single_gen, on_progress=progress_no_total.append)
+        assert skipped_report.documents[0].skipped_idempotent is True
+        assert progress_no_total[0].startswith("[1] doc_ok_1 skipped")
+        assert "eta=" not in progress_no_total[0]
+
+    async def test_continue_on_error_still_propagates_parser_unavailable(self) -> None:
+        def _missing_docling_factory() -> Any:
+            raise ModuleNotFoundError("No module named 'docling'")
+
+        extractor = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            converter_factory=_missing_docling_factory,
+        )
+        corpus = Corpus(_InMemoryStagingPool(), _FakeEmbedProvider(), extractor=extractor)
+
+        with pytest.raises(ParserUnavailableError):
+            await corpus.ingest([_sample_source()], continue_on_error=True)
