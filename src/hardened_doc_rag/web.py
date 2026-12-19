@@ -74,6 +74,7 @@ __all__ = [
     "create_app_from_env",
     "format_sse_event",
     "get_active_runtime",
+    "make_db_pool",
     "set_active_runtime",
 ]
 
@@ -530,6 +531,29 @@ def _register_auth_routes(
         return redirect
 
 
+def make_db_pool(
+    conninfo: str,
+    *,
+    max_size: int = 8,
+    server: bool = True,
+) -> AsyncConnectionPool:
+    """Create a psycopg AsyncConnectionPool compatible with Neon PgBouncer and scale-to-zero."""
+    # Disable server-side prepared statements so Neon's transaction-mode -pooler
+    # does not raise DuplicatePreparedStatement across pooled backends.
+    pool_kwargs: dict[str, Any] = {
+        "open": False,
+        "max_size": max_size,
+        "kwargs": {"prepare_threshold": None},
+    }
+    if server:
+        # Close idle connections before Neon's 5-minute auto-suspend and
+        # replace stale TLS sockets automatically on checkout.
+        pool_kwargs["min_size"] = 0
+        pool_kwargs["max_idle"] = 240.0
+        pool_kwargs["check"] = AsyncConnectionPool.check_connection
+    return AsyncConnectionPool(conninfo=conninfo, **pool_kwargs)
+
+
 def create_app(
     *,
     engine: QueryEngine | None = None,
@@ -566,7 +590,7 @@ def create_app(
                 set_active_runtime(None)
             return
 
-        async with AsyncConnectionPool(conninfo=cfg.database_url, open=False) as pool:
+        async with make_db_pool(cfg.database_url, max_size=8, server=True) as pool:
             provider = make_provider(cfg)
             reranker = make_reranker(cfg)
             corpus = Corpus(
@@ -670,8 +694,9 @@ def create_app(
 
 def create_app_from_env(*, mount_ui: bool = True, secure_cookies: bool = False) -> FastAPI:
     """Entry point used by `hardened-rag serve` and ASGI servers."""
+    cfg = AppSettings()
     return create_app(
-        settings=AppSettings(),
+        settings=cfg,
         mount_ui=mount_ui,
-        secure_cookies=secure_cookies,
+        secure_cookies=secure_cookies or cfg.secure_cookies,
     )
