@@ -66,6 +66,7 @@ __all__ = [
     "IngestReport",
     "MarkdownBlock",
     "ParserUnavailableError",
+    "PdfReadFailure",
     "ProseBlock",
     "QuarantineRecord",
     "TableBlock",
@@ -332,6 +333,34 @@ class DocumentIngestStatus:
     quarantine_breakdown: dict[QuarantineReason, int]
     parser_breakdown: dict[str, int] = field(default_factory=dict)
     error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PdfReadFailure:
+    doc_id: DocId
+    cause: OSError
+
+
+def _format_exception(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _failed_document_status(
+    doc_id: DocId,
+    *,
+    file_sha256: Sha256Hex,
+    error: str,
+) -> DocumentIngestStatus:
+    return DocumentIngestStatus(
+        doc_id=doc_id,
+        file_sha256=file_sha256,
+        skipped_idempotent=False,
+        indexed_pages=0,
+        quarantined_pages=0,
+        chunks_written=0,
+        quarantine_breakdown={},
+        error=error,
+    )
 
 
 @dataclass(slots=True)
@@ -1592,7 +1621,7 @@ class Corpus:
 
     async def ingest(
         self,
-        sources: Iterable[PdfSource],
+        sources: Iterable[PdfSource | PdfReadFailure],
         *,
         force_reingest: bool = False,
         continue_on_error: bool = False,
@@ -1613,27 +1642,31 @@ class Corpus:
         started_at = time.monotonic()
 
         for done, source in enumerate(sources, start=1):
-            try:
-                status = await self._ingest_single(source, force_reingest=force_reingest)
-            except ParserUnavailableError:
-                raise
-            except _DocumentIngestFailed as failure:
+            if isinstance(source, PdfReadFailure):
                 if not continue_on_error:
-                    raise failure.cause from None
-                status = failure.status
-            except Exception as exc:
-                if not continue_on_error:
-                    raise
-                status = DocumentIngestStatus(
-                    doc_id=source.doc_id,
+                    raise source.cause
+                status = _failed_document_status(
+                    source.doc_id,
                     file_sha256=Sha256Hex(""),
-                    skipped_idempotent=False,
-                    indexed_pages=0,
-                    quarantined_pages=0,
-                    chunks_written=0,
-                    quarantine_breakdown={},
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=_format_exception(source.cause),
                 )
+            else:
+                try:
+                    status = await self._ingest_single(source, force_reingest=force_reingest)
+                except ParserUnavailableError:
+                    raise
+                except _DocumentIngestFailed as failure:
+                    if not continue_on_error:
+                        raise failure.cause from None
+                    status = failure.status
+                except Exception as exc:
+                    if not continue_on_error:
+                        raise
+                    status = _failed_document_status(
+                        source.doc_id,
+                        file_sha256=Sha256Hex(""),
+                        error=_format_exception(exc),
+                    )
             statuses.append(status)
             indexed_total += status.indexed_pages
             quarantined_total += status.quarantined_pages
@@ -1676,7 +1709,7 @@ class Corpus:
         except Exception as exc:
             raise _DocumentIngestFailed(
                 exc,
-                progress.failed_status(source.doc_id, f"{type(exc).__name__}: {exc}"),
+                progress.failed_status(source.doc_id, _format_exception(exc)),
             ) from exc
 
     async def _ingest_document(

@@ -12,7 +12,7 @@ import typer
 import uvicorn
 
 from hardened_doc_rag.config import AppSettings
-from hardened_doc_rag.corpus import Corpus, ParserUnavailableError
+from hardened_doc_rag.corpus import Corpus, ParserUnavailableError, PdfReadFailure
 from hardened_doc_rag.eval_harness import (
     UNIDOC_DOMAINS,
     BenchmarkComparison,
@@ -95,14 +95,22 @@ def discover_pdf_paths(path: pathlib.Path, *, recursive: bool = True) -> list[pa
     return pdf_files
 
 
-def iter_pdf_sources(pdf_paths: Sequence[pathlib.Path], *, domain: str) -> Iterator[PdfSource]:
+def iter_pdf_sources(
+    pdf_paths: Sequence[pathlib.Path], *, domain: str
+) -> Iterator[PdfSource | PdfReadFailure]:
     """Lazily read one PDF file at a time into PdfSource objects."""
     domain_id = DomainId(domain)
     for pdf_file in pdf_paths:
+        doc_id = DocId(pdf_file.stem)
+        try:
+            raw_bytes = pdf_file.read_bytes()
+        except OSError as exc:
+            yield PdfReadFailure(doc_id=doc_id, cause=exc)
+            continue
         yield PdfSource(
-            doc_id=DocId(pdf_file.stem),
+            doc_id=doc_id,
             domain=domain_id,
-            raw_bytes=pdf_file.read_bytes(),
+            raw_bytes=raw_bytes,
             source_name=pdf_file.name,
         )
 
@@ -111,11 +119,18 @@ def load_pdf_sources(
     path: pathlib.Path, *, domain: str, recursive: bool = True
 ) -> list[PdfSource]:
     """Load one PDF file or all sorted `*.pdf` files in a directory into PdfSource objects."""
-    return list(iter_pdf_sources(discover_pdf_paths(path, recursive=recursive), domain=domain))
+    sources: list[PdfSource] = []
+    for source in iter_pdf_sources(
+        discover_pdf_paths(path, recursive=recursive), domain=domain
+    ):
+        if isinstance(source, PdfReadFailure):
+            raise source.cause
+        sources.append(source)
+    return sources
 
 
 async def _run_ingest(
-    sources: Iterable[PdfSource],
+    sources: Iterable[PdfSource | PdfReadFailure],
     *,
     profile: ProfileName,
     force: bool,
@@ -262,6 +277,9 @@ def ingest(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    if failures_output is not None:
+        failures_output.unlink(missing_ok=True)
+
     try:
         summary = asyncio.run(
             _run_ingest(
@@ -277,7 +295,7 @@ def ingest(
                 settings=AppSettings(),
             )
         )
-    except (ParserUnavailableError, ProviderError, RuntimeError) as exc:
+    except (ParserUnavailableError, ProviderError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 

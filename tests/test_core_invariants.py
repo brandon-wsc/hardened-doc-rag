@@ -22,6 +22,7 @@ from hardened_doc_rag.corpus import (
     DiskCachedVisualDescriber,
     ExtractedRawPage,
     ParserUnavailableError,
+    PdfReadFailure,
     _DoclingWithFallbackExtractor,
     build_dense_retrieval_sql,
     build_hybrid_retrieval_sql,
@@ -1373,6 +1374,50 @@ class TestStreamingIngestIsolationAndProgress:
         assert status.quarantined_pages == 1
         assert status.quarantine_breakdown == {QuarantineReason.EXACT_DUPLICATE: 1}
         assert status.parser_breakdown == {"docling": 2}
+
+    async def test_ingest_isolates_lazy_pdf_read_failures(self) -> None:
+        pages_by_doc = {
+            "doc_ok": [
+                ExtractedRawPage(
+                    page_number=1,
+                    markdown=(
+                        "Quarterly revenue report detailing cloud growth across enterprise accounts."
+                    ),
+                    parser_used="docling",
+                )
+            ]
+        }
+        corpus = Corpus(
+            _InMemoryStagingPool(),
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+        unreadable = PdfReadFailure(
+            doc_id=DocId("doc_missing"),
+            cause=FileNotFoundError("gone.pdf"),
+        )
+        readable = PdfSource(
+            doc_id=DocId("doc_ok"),
+            domain=DomainId("finance"),
+            raw_bytes=b"%PDF-ok",
+        )
+        progress_lines: list[str] = []
+
+        report = await corpus.ingest(
+            [unreadable, readable],
+            continue_on_error=True,
+            total_documents=2,
+            on_progress=progress_lines.append,
+        )
+
+        assert report.failed_documents == 1
+        assert report.documents[0].doc_id == DocId("doc_missing")
+        assert report.documents[0].error == "FileNotFoundError: gone.pdf"
+        assert report.documents[1].indexed_pages == 1
+        assert "doc_missing failed (FileNotFoundError: gone.pdf)" in progress_lines[0]
+
+        with pytest.raises(FileNotFoundError):
+            await corpus.ingest([unreadable], continue_on_error=False)
 
     async def test_continue_on_error_still_propagates_parser_unavailable(self) -> None:
         def _missing_docling_factory() -> Any:
