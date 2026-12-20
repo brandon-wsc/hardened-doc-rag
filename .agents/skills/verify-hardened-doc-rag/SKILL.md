@@ -1,6 +1,6 @@
 ---
 name: verify-hardened-doc-rag
-description: "Project-local self-harness for hardened-doc-rag (Core + Docker PostgreSQL 16 + FastAPI Web/SSE + CLI live flow + Chainlit UI socket flow). Use when proving schema quarantine FK enforcement, idempotent ingestion/re-ingestion, single-CTE hybrid retrieval, deterministic refusal gating, Magic Link SSE/rate-limit enforcement, live CLI `ingest`/`eval`/`serve`, or the mounted Chainlit UI streaming, citation-card, refusal, and rate-limit experience against a real Postgres container."
+description: "Project-local self-harness for hardened-doc-rag (Core + Docker PostgreSQL 16 + FastAPI Web/SSE + CLI live flow + Chainlit UI socket flow). Use when proving schema quarantine FK enforcement, idempotent ingestion/re-ingestion, dynamic separate-CTE hybrid retrieval, deterministic refusal gating, Magic Link SSE/rate-limit enforcement, live CLI `ingest`/`eval`/`serve`, or the mounted Chainlit UI streaming, citation-card, refusal, and rate-limit experience against a real Postgres container."
 ---
 
 # Verify `hardened-doc-rag` (Core + Docker Postgres + Web/SSE + CLI + Chainlit UI)
@@ -51,8 +51,8 @@ uv run --extra ui python .agents/skills/verify-hardened-doc-rag/scripts/verify_p
 Supported `--mode` values:
 - `doctor` — read-only connectivity + `pgvector` + schema check
 - `quarantine-fk` — proves `doc_staging` quarantine + raw SQL `INSERT` into `document_chunks` for a `QUARANTINED` page fails with PostgreSQL `ForeignKeyViolation` (`fk_chunks_indexed_staging`, SQLSTATE `23503`)
-- `hybrid-refusal` — proves real `Corpus.ingest` + single-CTE `_HYBRID_SQL` retrieval + in-domain `AnsweredOutcome` + out-of-domain `RefusedOutcome` (0 LLM calls)
-- `idempotent-reingest` — proves identical re-ingest skips idempotently, revised bytes cascade old chunks and re-hydrate MinHash LSH without self-quarantining, and identical bytes under a new `doc_id` route to `EXACT_DUPLICATE`
+- `hybrid-refusal` — proves real `Corpus.ingest` + dynamic separate-CTE hybrid retrieval (`build_hybrid_retrieval_sql`) + in-domain `AnsweredOutcome` + out-of-domain `RefusedOutcome` (0 LLM calls)
+- `idempotent-reingest` — proves identical re-ingest skips idempotently, revised bytes re-index without self-quarantining, and identical bytes under a new `doc_id` quarantine cleanly
 - `web-sse` — proves FastAPI `MagicLinkAuthMiddleware` header-spoof rejection, Magic Link cookie exchange, live Postgres-backed `/api/query` SSE streaming (`answer` + `refused`), and 429 rate-limit enforcement
 - `cli-flow` — generates a PDF with PyMuPDF, runs the real `hardened-rag ingest` CLI twice (index then idempotent skip), runs `hardened-rag eval --profiles v3_hardened --no-judge --no-rerank --no-query-vlm`, then starts `hardened-rag serve --no-ui` and proves `/healthz`, `/api/me` auth, Magic Link 303, and `/api/query` SSE answers + refuses OOD with 0 generator calls
 - `chainlit-ui` — seeds the finance table fixture, starts `hardened-rag serve` with Chainlit mounted at `/chat`, then proves: anonymous 401 on `/api/me` and `/chat`; Magic Link session cookie; `/chat` HTML shell; `/chat/auth/header` header-auth → `access_token` JWT cookie; `/chat/auth/config` (`requireLogin`, `headerAuth`); `/chat/project/settings` starters; Socket.IO `/chat/ws/socket.io` connect with both cookies; `client_message` → streamed tokens + `Retrieval & Guardrail` step + answer `update_message` + inline citation `element` whose persisted content is fetched from `/chat/project/file/{chainlitKey}`; out-of-domain refusal (`I cannot answer this question …`, 0 generator calls); third turn rate-limited (`Rate limit reached: …`, 0 generator calls)

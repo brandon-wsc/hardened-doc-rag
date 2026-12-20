@@ -19,6 +19,7 @@ uv run --extra ui python .agents/skills/verify-hardened-doc-rag/scripts/verify_p
 Expected end state: `passed: true`, `ingest_exit_code: 0`, `ingest_indexed_pages: 1`, `db_chunks_cli_report: 1`, `reingest_skipped_idempotent: true`, `eval_exit_code: 0`, `eval_chat_completion_calls >= 1`, `serve_ready: true`, `serve_sse_answered: true`, `serve_sse_ood_refused: true`, `serve_llm_calls_on_ood: 0`.
 
 ## Gotchas
+- This mode drives one PDF through `ingest`, `eval`, and `serve`; recursive discovery, `--failures-output`, stale output clearing, and `--fail-fast` wiring are covered by `tests/test_web_ui_cli.py`, and batch stop-on-failure behavior by `tests/test_core_invariants.py`.
 - The repo `.env` points at real provider settings; the harness overrides env per subprocess (`OPENAI_BASE_URL`/`EMBEDDING_BASE_URL` → local stub HTTP server, blank `RERANK_*`/`VLM_*`/`JUDGE_*`/`PDF_SOURCE_DIR`, fixed `MAGIC_TOKEN`/`SESSION_SECRET`, temp `PARSE_CACHE_DIR`).
 - Stub embedding heuristic: text containing "cloud", "operating margin", or "segment" maps near `e0` (in-domain); anything else maps to `e2` (OOD). Query/eval wording must include one of those terms.
 - `hardened-rag` console script is resolved from the interpreter's venv (`sys.executable` sibling) with `shutil.which` fallback; invoke via `uv run --extra ui python` so the venv contains the script and the UI extra.
