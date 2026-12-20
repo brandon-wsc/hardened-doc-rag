@@ -15,7 +15,13 @@ import psycopg
 import pytest
 from psycopg_pool import AsyncConnectionPool
 
-from hardened_doc_rag.corpus import Corpus, ExtractedRawPage
+from hardened_doc_rag.corpus import (
+    HNSW_VECTOR_INDEX_NAME,
+    Corpus,
+    ExtractedRawPage,
+    drop_vector_index,
+    rebuild_vector_index,
+)
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
     PROFILES,
@@ -431,3 +437,101 @@ async def test_halfvec_hnsw_index_and_dynamic_filtered_retrieval_paths(
     )
     assert isinstance(dense_only, GroundedEvidence)
     assert dense_only.chunks[0].doc_id == DocId("integ_hnsw")
+
+
+async def test_hnsw_vector_index_drop_deferred_ingest_and_rebuild(
+    pg_pool: AsyncConnectionPool[Any],
+) -> None:
+    """Dropping HNSW allows bulk ingest without recreating it, and rebuild restores a valid halfvec index."""
+    provider = _DeterministicProvider()
+    page_md = (
+        "## Bulk Ingest Margin\n\n"
+        "| Segment | Operating Margin |\n"
+        "| --- | --- |\n"
+        "| Cloud | 31.4% |"
+    )
+    pages = {
+        "integ_bulk_hnsw": [
+            ExtractedRawPage(page_number=1, markdown=page_md, parser_used="docling")
+        ]
+    }
+    source = PdfSource(
+        doc_id=DocId("integ_bulk_hnsw"),
+        domain=DomainId("finance"),
+        raw_bytes=b"%PDF-bulk-hnsw-v1",
+    )
+    corpus = Corpus(
+        pg_pool,
+        provider,
+        profile=PROFILES[ProfileName.V3_HARDENED],
+        extractor=_StaticExtractor(pages),
+    )
+    await corpus.ensure_ready()
+
+    try:
+        dropped = await drop_vector_index(pg_pool)
+        assert dropped is True
+        assert await drop_vector_index(pg_pool) is False
+
+        await corpus.ensure_ready(create_vector_index=False)
+        async with pg_pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT indexname
+                FROM pg_indexes
+                WHERE schemaname = current_schema()
+                  AND tablename = 'document_chunks'
+                  AND indexname = %s
+                """,
+                (HNSW_VECTOR_INDEX_NAME,),
+            )
+            assert await cur.fetchone() is None
+
+        report = await corpus.ingest([source], force_reingest=True)
+        assert report.total_indexed_pages == 1
+
+        decision = await corpus.retrieve(
+            "What was Cloud operating margin?",
+            filters=SearchFilter(domain=DomainId("finance"), doc_id=DocId("integ_bulk_hnsw")),
+        )
+        assert isinstance(decision, GroundedEvidence)
+        assert decision.chunks[0].doc_id == DocId("integ_bulk_hnsw")
+
+        rebuilt = await rebuild_vector_index(pg_pool, maintenance_work_mem="64MB")
+        assert rebuilt.index_name == HNSW_VECTOR_INDEX_NAME
+        assert rebuilt.status == "rebuilt"
+        assert rebuilt.maintenance_work_mem == "64MB"
+        assert rebuilt.concurrently is False
+
+        async with pg_pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT i.indisvalid, pg_get_indexdef(i.indexrelid)
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_index i ON i.indexrelid = c.oid
+                WHERE n.nspname = current_schema()
+                  AND c.relname = %s
+                """,
+                (HNSW_VECTOR_INDEX_NAME,),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            assert bool(row[0]) is True
+            indexdef = str(row[1]).lower()
+            assert "halfvec" in indexdef
+            assert "hnsw" in indexdef
+
+        idempotent = await rebuild_vector_index(pg_pool, maintenance_work_mem="64MB")
+        assert idempotent.status == "already_valid"
+
+        concurrent_rebuild = await rebuild_vector_index(
+            pg_pool,
+            maintenance_work_mem="64MB",
+            concurrently=True,
+            force=True,
+        )
+        assert concurrent_rebuild.status == "rebuilt"
+        assert concurrent_rebuild.concurrently is True
+    finally:
+        await rebuild_vector_index(pg_pool)

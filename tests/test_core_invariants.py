@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import (
+    HNSW_VECTOR_INDEX_NAME,
     MINHASH_LSH_THRESHOLD,
     MINHASH_NUM_PERM,
     Corpus,
@@ -24,8 +25,10 @@ from hardened_doc_rag.corpus import (
     ExtractedRawPage,
     ParserUnavailableError,
     PdfReadFailure,
+    PreparseDocumentResult,
     _DoclingWithFallbackExtractor,
     _IndexedPageWrite,
+    _strip_hnsw_index_ddl,
     build_dense_retrieval_sql,
     build_hybrid_retrieval_sql,
     build_lexical_tsquery,
@@ -39,7 +42,9 @@ from hardened_doc_rag.corpus import (
     has_image_placeholders,
     inspect_page,
     merge_visual_description,
+    preparse_pdfs,
     serialize_minhash,
+    validate_maintenance_work_mem,
 )
 from hardened_doc_rag.types import (
     PROFILES,
@@ -1692,3 +1697,198 @@ class TestStreamingIngestIsolationAndProgress:
         assert report.total_quarantined_pages == 3
         assert len(pool.staging_rows) == 3
         assert pool.commit_count == 1
+
+
+def _picklable_preparse_stub(
+    pdf_path_str: str,
+    cache_dir_str: str,
+    force: bool,
+) -> PreparseDocumentResult:
+    pdf_path = Path(pdf_path_str)
+    cache_dir = Path(cache_dir_str)
+    doc_id = DocId(pdf_path.stem)
+    if pdf_path.stem == "missing_docling":
+        raise ParserUnavailableError("Docling is not installed.")
+    if pdf_path.stem == "broken_doc":
+        return PreparseDocumentResult(
+            doc_id=doc_id,
+            source_path=pdf_path_str,
+            status="failed",
+            error="ValueError: corrupt PDF container",
+        )
+    raw = pdf_path.read_bytes()
+    file_sha = compute_sha256(raw)
+    cache = DiskCachedPdfExtractor(cache_dir, allow_fallback=False)
+    cache_path = cache._cache_path(file_sha)
+    if not force and cache._load_cached(cache_path) is not None:
+        return PreparseDocumentResult(
+            doc_id=doc_id,
+            source_path=pdf_path_str,
+            status="cached",
+            file_sha256=file_sha,
+            page_count=2,
+        )
+    pages = [
+        ExtractedRawPage(page_number=1, markdown=f"Page 1 of {doc_id}", parser_used="docling"),
+        ExtractedRawPage(page_number=2, markdown=f"Page 2 of {doc_id}", parser_used="docling"),
+    ]
+    cache._write_cached(cache_path, doc_id=doc_id, file_sha256=file_sha, pages=pages)
+    return PreparseDocumentResult(
+        doc_id=doc_id,
+        source_path=pdf_path_str,
+        status="parsed",
+        file_sha256=file_sha,
+        page_count=len(pages),
+    )
+
+
+class TestParallelPreparseAndHnswHelpers:
+    def test_preparse_skips_cached_without_invoking_worker_and_preserves_order(
+        self, tmp_path: Path
+    ) -> None:
+        cache_dir = tmp_path / "cache"
+        pdf_a = tmp_path / "alpha.pdf"
+        pdf_b = tmp_path / "beta.pdf"
+        pdf_a.write_bytes(b"%PDF-alpha")
+        pdf_b.write_bytes(b"%PDF-beta")
+
+        cache = DiskCachedPdfExtractor(cache_dir, allow_fallback=False)
+        sha_a = compute_sha256(pdf_a.read_bytes())
+        cache._write_cached(
+            cache._cache_path(sha_a),
+            doc_id=DocId("alpha"),
+            file_sha256=sha_a,
+            pages=[ExtractedRawPage(page_number=1, markdown="Cached page", parser_used="docling")],
+        )
+
+        invoked: list[str] = []
+
+        def _tracking_worker(
+            pdf_path_str: str, cache_dir_str: str, force: bool
+        ) -> PreparseDocumentResult:
+            invoked.append(Path(pdf_path_str).stem)
+            return _picklable_preparse_stub(pdf_path_str, cache_dir_str, force)
+
+        report = preparse_pdfs(
+            [pdf_a, pdf_b],
+            cache_dir,
+            workers=1,
+            worker_fn=_tracking_worker,
+        )
+
+        assert invoked == ["beta"]
+        assert [str(d.doc_id) for d in report.documents] == ["alpha", "beta"]
+        assert report.cached_documents == 1
+        assert report.parsed_documents == 1
+        assert report.failed_documents == 0
+        assert report.total_pages == 3
+
+        invoked.clear()
+        forced = preparse_pdfs(
+            [pdf_a, pdf_b],
+            cache_dir,
+            workers=1,
+            force=True,
+            worker_fn=_tracking_worker,
+        )
+        assert invoked == ["alpha", "beta"]
+        assert forced.parsed_documents == 2
+        assert forced.cached_documents == 0
+
+    def test_preparse_process_pool_spawn_preserves_order_and_populates_cache(
+        self, tmp_path: Path
+    ) -> None:
+        cache_dir = tmp_path / "cache"
+        pdfs = []
+        for name in ("doc_c", "doc_a", "doc_b"):
+            p = tmp_path / f"{name}.pdf"
+            p.write_bytes(f"%PDF-{name}".encode())
+            pdfs.append(p)
+
+        progress_lines: list[str] = []
+        report = preparse_pdfs(
+            pdfs,
+            cache_dir,
+            workers=2,
+            on_progress=progress_lines.append,
+            worker_fn=_picklable_preparse_stub,
+        )
+
+        assert [str(d.doc_id) for d in report.documents] == ["doc_c", "doc_a", "doc_b"]
+        assert report.parsed_documents == 3
+        assert report.failed_documents == 0
+        assert report.total_pages == 6
+        assert len(progress_lines) == 3
+
+        cache = DiskCachedPdfExtractor(cache_dir, allow_fallback=False)
+        for p in pdfs:
+            cached = cache._load_cached(cache._cache_path(compute_sha256(p.read_bytes())))
+            assert cached is not None
+            assert len(cached) == 2
+
+    def test_preparse_error_isolation_fail_fast_and_parser_unavailable(
+        self, tmp_path: Path
+    ) -> None:
+        cache_dir = tmp_path / "cache"
+        broken = tmp_path / "broken_doc.pdf"
+        good = tmp_path / "good_doc.pdf"
+        missing_docling = tmp_path / "missing_docling.pdf"
+        broken.write_bytes(b"%PDF-broken")
+        good.write_bytes(b"%PDF-good")
+        missing_docling.write_bytes(b"%PDF-docling")
+
+        isolated = preparse_pdfs(
+            [broken, good],
+            cache_dir,
+            workers=2,
+            continue_on_error=True,
+            worker_fn=_picklable_preparse_stub,
+        )
+        assert isolated.failed_documents == 1
+        assert isolated.parsed_documents == 1
+        assert isolated.documents[0].status == "failed"
+        assert isolated.documents[0].error == "ValueError: corrupt PDF container"
+        assert isolated.documents[1].status == "parsed"
+
+        with pytest.raises(RuntimeError, match="Failed to preparse broken_doc"):
+            preparse_pdfs(
+                [broken, good],
+                cache_dir,
+                workers=1,
+                force=True,
+                continue_on_error=False,
+                worker_fn=_picklable_preparse_stub,
+            )
+
+        with pytest.raises(ParserUnavailableError, match="Docling is not installed"):
+            preparse_pdfs(
+                [missing_docling, good],
+                cache_dir,
+                workers=2,
+                force=True,
+                continue_on_error=True,
+                worker_fn=_picklable_preparse_stub,
+            )
+
+    def test_strip_hnsw_index_ddl_removes_only_hnsw_creation(self) -> None:
+        schema_path = Path(__file__).resolve().parents[1] / "sql" / "schema.sql"
+        raw_ddl = schema_path.read_text(encoding="utf-8")
+        stripped = _strip_hnsw_index_ddl(raw_ddl)
+
+        assert f"CREATE INDEX IF NOT EXISTS {HNSW_VECTOR_INDEX_NAME}" not in stripped
+        assert "CREATE TABLE IF NOT EXISTS doc_staging" in stripped
+        assert "CREATE TABLE IF NOT EXISTS document_chunks" in stripped
+        assert "CREATE INDEX IF NOT EXISTS idx_chunks_tsv_gin" in stripped
+        assert "CREATE INDEX IF NOT EXISTS idx_chunks_filter" in stripped
+
+    @pytest.mark.parametrize("valid", ["256MB", "1GB", "512kB", "2TB", " 64MB "])
+    def test_validate_maintenance_work_mem_accepts_valid_sizes(self, valid: str) -> None:
+        assert validate_maintenance_work_mem(valid) == valid.strip()
+
+    @pytest.mark.parametrize(
+        "invalid",
+        ["", "0MB", "-64MB", "512mb", "512MB; DROP TABLE document_chunks;", "1.5GB", "unlimited"],
+    )
+    def test_validate_maintenance_work_mem_rejects_invalid_values(self, invalid: str) -> None:
+        with pytest.raises(ValueError, match="Invalid maintenance_work_mem"):
+            validate_maintenance_work_mem(invalid)
