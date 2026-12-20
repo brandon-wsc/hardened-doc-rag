@@ -11,7 +11,7 @@ Ingest a PDF containing blank or garbled pages via `Corpus.ingest()` under `v3_h
 ## Driving it with verify_postgres.py
 ```bash
 DATABASE_URL="postgresql://rag:rag_dev_password@localhost:55432/hardened_doc_rag" \
-uv run python .agents/skills/verify-hardened-doc-rag/scripts/verify_postgres.py \
+uv run --extra ui python .agents/skills/verify-hardened-doc-rag/scripts/verify_postgres.py \
   --mode quarantine-fk \
   --evidence-dir /tmp/verify-hardened-doc-rag-evidence/quarantine-fk
 ```

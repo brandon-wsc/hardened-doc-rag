@@ -4,7 +4,7 @@ Short map for coding agents. Prefer these sources over inventing parallel docs o
 
 ## What this is
 
-Production-grade, fault-tolerant PDF RAG system evaluated against `Salesforce/UniDoc-Bench` (starting with the `finance` subset). Built with Python 3.11+ (`uv`), FastAPI + Pydantic v2, PostgreSQL (`pgvector` + `tsvector`), native LLM SDKs, and Chainlit mounted on FastAPI.
+Production-grade, fault-tolerant PDF RAG system evaluated against `Salesforce/UniDoc-Bench` (starting with the `finance` subset). Built with Python 3.11-3.13 (`uv`), FastAPI + Pydantic v2, PostgreSQL (`pgvector` + `tsvector`), native LLM SDKs, and Chainlit mounted on FastAPI.
 
 ## Single sources of truth
 
@@ -16,10 +16,11 @@ Production-grade, fault-tolerant PDF RAG system evaluated against `Salesforce/Un
 
 ## Hard boundaries
 
-1. **No black-box RAG frameworks** — use native LLM SDKs with Structured Outputs + Pydantic v2 validation directly (no LangChain / LlamaIndex).
+1. **No black-box RAG frameworks** — use native LLM SDKs with Structured Outputs + Pydantic v2 validation directly (no LangChain / LlamaIndex / PydanticAI).
 2. **Quarantine before indexing** — corrupted or unparseable pages route to `doc_staging` with status `QUARANTINED` and a reason; they must never enter `document_chunks`.
 3. **Table-preserving chunking** — never split chunks inside a Markdown table.
 4. **Deterministic refusal gate** — queries below the relevance score threshold short-circuit before LLM generation.
+5. **Scoped corpus SQL**: Application SQL touching `doc_staging` or `document_chunks` filters by `profile`, and by `domain` on writes and domain-targeted reads. Exceptions are exact `staging_id` chunk cleanup, optional domain filters, `_build_filter_where`-generated `where_sql` (profile-scoped, optional domain for corpus-wide retrieval), and the profile-scoped `list_domains` catalog. Enforced by `scripts/check-boundaries.py`.
 
 ## Branching & PRs
 

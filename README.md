@@ -1,13 +1,13 @@
 # hardened-doc-rag
 
-Fault-tolerant PDF RAG system evaluated against `Salesforce/UniDoc-Bench`. It runs on Python 3.12 (`uv`), FastAPI with Pydantic v2, PostgreSQL (`pgvector` and `tsvector`), native OpenAI-compatible SDK calls, and Chainlit mounted at `/chat`.
+Fault-tolerant PDF RAG system evaluated against `Salesforce/UniDoc-Bench`. It runs on Python 3.11-3.13 (`uv`), FastAPI with Pydantic v2, PostgreSQL (`pgvector` and `tsvector`), native OpenAI-compatible SDK calls, and Chainlit mounted at `/chat`.
 
 ## Documentation map
 
 - [AGENTS.md](AGENTS.md) lists hard architectural boundaries and quick commands.
 - [CONTEXT.md](CONTEXT.md) defines the domain glossary.
 - [docs/adr/](docs/adr/) holds active architecture decision records.
-- [docs/TESTING.md](docs/TESTING.md) describes unit tests, PostgreSQL integration tests, and the live verification harness.
+- [docs/TESTING.md](docs/TESTING.md) describes unit tests, PostgreSQL integration tests, the live verification harness, and mechanical gates.
 
 ## Local development
 
@@ -34,6 +34,10 @@ cp .env.example .env
 ```bash
 uv run hardened-rag ingest path/to/pdfs --domain finance
 ```
+
+Ingestion scans directories recursively by default, ignores dot-prefixed paths, and rejects duplicate PDF stems because they map to the same `doc_id`. Batch runs continue past per-document failures and print progress plus a JSON summary; use `--fail-fast` to stop on the first failure, `--no-recursive` to limit discovery to top-level PDFs, and `--failures-output <file>` to write a JSONL failures manifest. Without Docling installed, documents that require extraction fail fast unless you pass `--allow-fallback-parser` to use PyMuPDF and pdfplumber.
+
+Re-ingesting an unchanged PDF skips already-terminal pages without re-indexing. Revised bytes for an existing document replace prior staged pages and indexed chunks after extraction runs, and an unavailable parser leaves prior indexed rows searchable. Dedup state hydrates lazily per profile and domain, and resetting a document evicts only that document's entries.
 
 5. Start the FastAPI and Chainlit server:
 
@@ -90,3 +94,4 @@ Non-secret defaults (`OPENAI_BASE_URL`, `LLM_MODEL`, `EMBEDDING_MODEL`, `EMBEDDI
 - `cloudflare/wrangler.jsonc` sets `max_instances` to `1`, and `cloudflare/src/index.ts` routes all HTTP, SSE, and WebSocket requests to the `"primary"` container instance. Keeping one instance preserves in-memory `AccessGate` quota counters and login throttle state.
 - `RagContainer` sets `sleepAfter = "15m"`. In server mode, `make_db_pool` sets `min_size=0`, `max_idle=240.0`, `check=AsyncConnectionPool.check_connection`, and `prepare_threshold=None`. Idle connections close before Neon's 5-minute auto-suspend, and stale TLS sockets are replaced on checkout.
 - `PDF_SOURCE_DIR` and query-time visual page inspection are optional in container deployments. When `PDF_SOURCE_DIR` is unset, queries answer from indexed Markdown chunks and tables in PostgreSQL without local PDF files.
+- CLI artifact outputs (`ingest --failures-output`, `eval --output`, `eval --cases-output`) are cleared during option parsing so a failed run does not leave an old file behind; `--help` and parse errors before the output option leave existing files intact.
