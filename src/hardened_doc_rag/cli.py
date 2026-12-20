@@ -193,6 +193,13 @@ async def _run_ingest(
     }
 
 
+def _clear_existing_output(value: pathlib.Path | None) -> pathlib.Path | None:
+    """Unlink a stale output artifact before the command runs so failed runs leave no old results."""
+    if value is not None:
+        value.unlink(missing_ok=True)
+    return value
+
+
 def _write_failures_manifest(
     failures_output: pathlib.Path,
     *,
@@ -267,13 +274,11 @@ def ingest(
         typer.Option(
             "--failures-output",
             help="Optional JSONL file path to write failed document entries.",
+            callback=_clear_existing_output,
         ),
     ] = None,
 ) -> None:
     """Parse, quarantine, chunk, dedup, embed, and index PDFs into PostgreSQL."""
-    if failures_output is not None:
-        failures_output.unlink(missing_ok=True)
-
     try:
         pdf_paths = discover_pdf_paths(path, recursive=recursive)
     except (FileNotFoundError, ValueError) as exc:
@@ -518,13 +523,18 @@ def eval_cmd(
     ] = True,
     output: Annotated[
         pathlib.Path | None,
-        typer.Option("--output", help="Optional Markdown file path to write results."),
+        typer.Option(
+            "--output",
+            help="Optional Markdown file path to write results.",
+            callback=_clear_existing_output,
+        ),
     ] = None,
     cases_output: Annotated[
         pathlib.Path | None,
         typer.Option(
             "--cases-output",
             help="Optional JSONL file path to write per-case diagnostic traces.",
+            callback=_clear_existing_output,
         ),
     ] = None,
     audit_file: Annotated[

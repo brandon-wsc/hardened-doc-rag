@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import importlib
 import importlib.util
 import json
 import os
@@ -510,7 +511,7 @@ async def _run_doctor(database_url: str) -> dict[str, Any]:
     }
 
 
-async def _prove_quarantine_fk(pool: AsyncConnectionPool, provider: _DeterministicProvider) -> dict[str, Any]:
+async def _prove_quarantine_fk(pool: AsyncConnectionPool[Any], provider: _DeterministicProvider) -> dict[str, Any]:
     pages = {
         "verify_bad": [
             ExtractedRawPage(page_number=1, markdown="   ", parser_used="docling"),
@@ -535,7 +536,10 @@ async def _prove_quarantine_fk(pool: AsyncConnectionPool, provider: _Determinist
     fk_sqlstate: str | None = None
     async with pool.connection() as conn, conn.cursor() as cur:
         await cur.execute(
-            "SELECT staging_id FROM doc_staging WHERE doc_id = 'verify_bad' AND status = 'QUARANTINED' LIMIT 1"
+            "SELECT staging_id FROM doc_staging "
+            "WHERE profile = %s AND domain = %s AND doc_id = %s AND status = 'QUARANTINED' "
+            "LIMIT 1",
+            ("v3_hardened", "finance", "verify_bad"),
         )
         row = await cur.fetchone()
         if row is None:
@@ -577,7 +581,7 @@ async def _prove_quarantine_fk(pool: AsyncConnectionPool, provider: _Determinist
 
 
 async def _seed_verify_10k(
-    pool: AsyncConnectionPool,
+    pool: AsyncConnectionPool[Any],
     provider: _DeterministicProvider,
 ) -> Corpus:
     table_md = (
@@ -603,7 +607,7 @@ async def _seed_verify_10k(
 
 
 async def _seed_verify_health(
-    pool: AsyncConnectionPool,
+    pool: AsyncConnectionPool[Any],
     provider: _DeterministicProvider,
 ) -> Corpus:
     health_md = (
@@ -629,7 +633,7 @@ async def _seed_verify_health(
     return corpus
 
 
-async def _prove_hybrid_refusal(pool: AsyncConnectionPool, provider: _DeterministicProvider) -> dict[str, Any]:
+async def _prove_hybrid_refusal(pool: AsyncConnectionPool[Any], provider: _DeterministicProvider) -> dict[str, Any]:
     corpus = await _seed_verify_10k(pool, provider)
 
     engine = QueryEngine(corpus, provider)
@@ -665,7 +669,7 @@ async def _prove_hybrid_refusal(pool: AsyncConnectionPool, provider: _Determinis
     }
 
 
-async def _prove_idempotent_reingest(pool: AsyncConnectionPool, provider: _DeterministicProvider) -> dict[str, Any]:
+async def _prove_idempotent_reingest(pool: AsyncConnectionPool[Any], provider: _DeterministicProvider) -> dict[str, Any]:
     page_md = (
         "Consolidated statements of cash flows for fiscal year 2024 show strong operating cash generation "
         "driven by enterprise cloud subscriptions and disciplined capital allocation."
@@ -776,7 +780,7 @@ async def _prove_web_auth_and_sse(
 
 
 async def _prove_cli_flow(
-    pool: AsyncConnectionPool,
+    pool: AsyncConnectionPool[Any],
     database_url: str,
     scratch_dir: pathlib.Path,
 ) -> dict[str, Any]:
@@ -830,7 +834,7 @@ async def _prove_cli_flow(
         )
         documents = ingest_summary.get("documents") or []
         _require(
-            documents and documents[0].get("doc_id") == "cli_report",
+            bool(documents and documents[0].get("doc_id") == "cli_report"),
             f"CLI ingest summary missing cli_report: {ingest_summary}",
         )
         _require(
@@ -857,9 +861,11 @@ async def _prove_cli_flow(
         reingest_summary = json.loads(reingest_out)
         reingest_docs = reingest_summary.get("documents") or []
         _require(
-            reingest_summary.get("total_indexed_pages") == 0
-            and reingest_docs
-            and reingest_docs[0].get("skipped_idempotent") is True,
+            bool(
+                reingest_summary.get("total_indexed_pages") == 0
+                and reingest_docs
+                and reingest_docs[0].get("skipped_idempotent") is True
+            ),
             f"Expected idempotent skip on second CLI ingest: {reingest_summary}",
         )
 
@@ -1085,13 +1091,13 @@ async def _open_chainlit_socket(
 
 
 async def _prove_chainlit_ui(
-    pool: AsyncConnectionPool,
+    pool: AsyncConnectionPool[Any],
     database_url: str,
     scratch_dir: pathlib.Path,
     provider: _DeterministicProvider,
 ) -> dict[str, Any]:
     try:
-        import socketio
+        socketio: Any = importlib.import_module("socketio")
     except ImportError as exc:
         raise RuntimeError(
             "Chainlit UI verification needs the optional ui extra: run "

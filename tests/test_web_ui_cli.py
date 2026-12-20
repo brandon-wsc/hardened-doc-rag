@@ -838,6 +838,40 @@ class TestCliHelpers:
         assert result.exit_code == 1
         assert "Path does not exist" in result.output
 
+    def test_cli_help_preserves_existing_output_files(self, tmp_path: pathlib.Path) -> None:
+        stale_output = tmp_path / "results.md"
+        stale_output.write_text("keep", encoding="utf-8")
+
+        result = CliRunner().invoke(cli_app, ["eval", "--output", str(stale_output), "--help"])
+
+        assert result.exit_code == 0
+        assert stale_output.read_text(encoding="utf-8") == "keep"
+
+    def test_cli_eval_clears_stale_output_files_on_invalid_profile(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        stale_output = tmp_path / "results.md"
+        stale_cases = tmp_path / "cases.jsonl"
+        stale_output.write_text("stale results", encoding="utf-8")
+        stale_cases.write_text('{"stale": true}\n', encoding="utf-8")
+
+        result = CliRunner().invoke(
+            cli_app,
+            [
+                "eval",
+                "--profiles",
+                "not_a_profile",
+                "--output",
+                str(stale_output),
+                "--cases-output",
+                str(stale_cases),
+            ],
+        )
+
+        assert result.exit_code == 1
+        assert not stale_output.exists()
+        assert not stale_cases.exists()
+
     def test_cli_ingest_surfaces_parser_breakdown_fallback_flag_and_errors(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

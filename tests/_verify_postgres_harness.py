@@ -1,0 +1,1 @@
+../.agents/skills/verify-hardened-doc-rag/scripts/verify_postgres.py

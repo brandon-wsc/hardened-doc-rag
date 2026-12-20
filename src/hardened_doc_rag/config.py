@@ -7,6 +7,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from hardened_doc_rag.types import VECTOR_DIMENSIONS, GenerationPolicy, RelevanceThresholds
 
+# Domain default instances keep AppSettings field defaults aligned with their projections.
+_RELEVANCE_DEFAULTS = RelevanceThresholds()
+_POLICY_DEFAULTS = GenerationPolicy()
+
 
 class AppSettings(BaseSettings):
     """Validated runtime configuration supporting OpenAI and OpenRouter endpoints."""
@@ -77,25 +81,55 @@ class AppSettings(BaseSettings):
     parse_cache_dir: str | None = Field(default=None)
 
     # Deterministic refusal gate thresholds
-    min_dense_similarity: float = Field(default=0.38, ge=0.0, le=1.0)
-    lexical_rescue_dense_floor: float = Field(default=0.22, ge=0.0, le=1.0)
-    lexical_rescue_min_bm25: float = Field(default=0.28, ge=0.0)
-    min_rerank_score: float = Field(default=0.05, ge=0.0, le=1.0)
+    min_dense_similarity: float = Field(
+        default=_RELEVANCE_DEFAULTS.min_dense_similarity, ge=0.0, le=1.0
+    )
+    lexical_rescue_dense_floor: float = Field(
+        default=_RELEVANCE_DEFAULTS.lexical_rescue_dense_floor, ge=0.0, le=1.0
+    )
+    lexical_rescue_min_bm25: float = Field(
+        default=_RELEVANCE_DEFAULTS.lexical_rescue_min_bm25, ge=0.0
+    )
+    min_rerank_score: float = Field(
+        default=_RELEVANCE_DEFAULTS.min_rerank_score, ge=0.0, le=1.0
+    )
 
     # Generator fault-tolerance & tail-latency policy
-    gen_total_deadline_seconds: float = Field(default=60.0, gt=0.0)
-    gen_ttft_timeout_seconds: float = Field(default=10.0, gt=0.0)
-    gen_chunk_timeout_seconds: float = Field(default=8.0, gt=0.0)
-    gen_attempt_timeout_seconds: float = Field(default=25.0, gt=0.0)
-    gen_hedge_delay_seconds: float | None = Field(default=3.5, gt=0.0)
-    query_vlm_budget_seconds: float = Field(default=20.0, gt=0.0)
+    gen_total_deadline_seconds: float = Field(
+        default=_POLICY_DEFAULTS.total_deadline_seconds, gt=0.0
+    )
+    gen_ttft_timeout_seconds: float = Field(
+        default=_POLICY_DEFAULTS.ttft_timeout_seconds, gt=0.0
+    )
+    gen_chunk_timeout_seconds: float = Field(
+        default=_POLICY_DEFAULTS.chunk_timeout_seconds, gt=0.0
+    )
+    gen_attempt_timeout_seconds: float = Field(
+        default=_POLICY_DEFAULTS.attempt_timeout_seconds, gt=0.0
+    )
+    gen_hedge_delay_seconds: float | None = Field(
+        default=_POLICY_DEFAULTS.hedge_delay_seconds, gt=0.0
+    )
+    query_vlm_budget_seconds: float = Field(
+        default=_POLICY_DEFAULTS.visual_inspection_budget_seconds, gt=0.0
+    )
     query_vlm_timeout_seconds: float = Field(default=20.0, gt=0.0)
-    gen_max_transport_retries: int = Field(default=2, ge=0)
-    gen_circuit_failure_threshold: int = Field(default=3, ge=1)
-    gen_circuit_cooldown_seconds: float = Field(default=30.0, gt=0.0)
-    gen_max_consecutive_whitespace: int = Field(default=256, ge=16)
-    gen_retry_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    gen_retry_frequency_penalty: float = Field(default=0.2, ge=0.0, le=2.0)
+    gen_max_transport_retries: int = Field(default=_POLICY_DEFAULTS.max_transport_retries, ge=0)
+    gen_circuit_failure_threshold: int = Field(
+        default=_POLICY_DEFAULTS.circuit_failure_threshold, ge=1
+    )
+    gen_circuit_cooldown_seconds: float = Field(
+        default=_POLICY_DEFAULTS.circuit_cooldown_seconds, gt=0.0
+    )
+    gen_max_consecutive_whitespace: int = Field(
+        default=_POLICY_DEFAULTS.max_consecutive_whitespace, ge=16
+    )
+    gen_retry_temperature: float = Field(
+        default=_POLICY_DEFAULTS.retry_temperature, ge=0.0, le=2.0
+    )
+    gen_retry_frequency_penalty: float = Field(
+        default=_POLICY_DEFAULTS.retry_frequency_penalty, ge=0.0, le=2.0
+    )
 
     @property
     def resolved_judge_api_key(self) -> str:
