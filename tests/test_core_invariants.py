@@ -25,6 +25,7 @@ from hardened_doc_rag.corpus import (
     ParserUnavailableError,
     PdfReadFailure,
     _DoclingWithFallbackExtractor,
+    _IndexedPageWrite,
     build_dense_retrieval_sql,
     build_hybrid_retrieval_sql,
     build_lexical_tsquery,
@@ -67,7 +68,6 @@ from hardened_doc_rag.types import (
     Sha256Hex,
     StagingId,
     Vector,
-    VerifiedChunk,
 )
 
 
@@ -668,6 +668,8 @@ class _InMemoryStagingCursor:
     def __init__(self, pool: _InMemoryStagingPool) -> None:
         self._pool = pool
         self._rows: list[tuple[Any, ...]] = []
+        self._result_sets: list[list[tuple[Any, ...]]] = []
+        self._result_idx = 0
 
     async def __aenter__(self) -> _InMemoryStagingCursor:
         return self
@@ -675,15 +677,13 @@ class _InMemoryStagingCursor:
     async def __aexit__(self, *args: object) -> None:
         _ = args
 
-    async def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
-        normalized = " ".join(sql.split())
-        self._pool.executed_sql.append((normalized, params))
-        self._rows = []
-
+    def _run_statement(
+        self, normalized: str, params: tuple[Any, ...] | None
+    ) -> list[tuple[Any, ...]]:
         if "SELECT staging_id, doc_id, content_sha256, minhash_signature FROM doc_staging" in normalized:
             assert params is not None
             profile, domain = params
-            self._rows = [
+            return [
                 (
                     row["staging_id"],
                     row["doc_id"],
@@ -695,17 +695,17 @@ class _InMemoryStagingCursor:
                 and row["domain"] == domain
                 and row["status"] == "INDEXED"
             ]
-        elif "SELECT page_number, file_sha256, status FROM doc_staging" in normalized:
+        if "SELECT page_number, file_sha256, status FROM doc_staging" in normalized:
             assert params is not None
             profile, domain, doc_id = params
-            self._rows = [
+            return [
                 (row["page_number"], row["file_sha256"], row["status"])
                 for row in self._pool.staging_rows.values()
                 if row["profile"] == profile
                 and row["domain"] == domain
                 and row["doc_id"] == doc_id
             ]
-        elif normalized.startswith("DELETE FROM doc_staging"):
+        if normalized.startswith("DELETE FROM doc_staging"):
             assert params is not None
             profile, domain, doc_id = params
             keys_to_delete = [
@@ -715,9 +715,29 @@ class _InMemoryStagingCursor:
                 and row["domain"] == domain
                 and row["doc_id"] == doc_id
             ]
+            deleted_ids = {self._pool.staging_rows[key]["staging_id"] for key in keys_to_delete}
             for key in keys_to_delete:
                 del self._pool.staging_rows[key]
-        elif "INSERT INTO doc_staging" in normalized and "'INDEXED'" in normalized:
+            if deleted_ids:
+                self._pool.chunk_rows = [
+                    chunk for chunk in self._pool.chunk_rows if chunk["staging_id"] not in deleted_ids
+                ]
+            return []
+        if normalized.startswith("DELETE FROM document_chunks"):
+            assert params is not None
+            profile, domain, staging_ids = params
+            id_set = set(staging_ids)
+            self._pool.chunk_rows = [
+                chunk
+                for chunk in self._pool.chunk_rows
+                if not (
+                    chunk["profile"] == profile
+                    and chunk["domain"] == domain
+                    and chunk["staging_id"] in id_set
+                )
+            ]
+            return []
+        if "INSERT INTO doc_staging" in normalized and "'INDEXED'" in normalized:
             assert params is not None
             (
                 staging_id,
@@ -745,8 +765,8 @@ class _InMemoryStagingCursor:
                 "cleaned_markdown": cleaned_markdown,
                 "minhash_signature": minhash_signature,
             }
-            self._rows = [(persisted_id,)]
-        elif "INSERT INTO doc_staging" in normalized and "'QUARANTINED'" in normalized:
+            return [(persisted_id,)]
+        if "INSERT INTO doc_staging" in normalized and "'QUARANTINED'" in normalized:
             assert params is not None
             (
                 staging_id,
@@ -772,6 +792,70 @@ class _InMemoryStagingCursor:
                 "cleaned_markdown": None,
                 "minhash_signature": None,
             }
+            return []
+        if "INSERT INTO document_chunks" in normalized:
+            assert params is not None
+            (
+                chunk_id,
+                staging_id,
+                doc_id,
+                page_number,
+                chunk_index,
+                domain,
+                profile,
+                has_table,
+                content,
+                embedding,
+            ) = params
+            self._pool.chunk_rows.append(
+                {
+                    "chunk_id": chunk_id,
+                    "staging_id": staging_id,
+                    "doc_id": doc_id,
+                    "page_number": page_number,
+                    "chunk_index": chunk_index,
+                    "domain": domain,
+                    "profile": profile,
+                    "has_table": has_table,
+                    "content": content,
+                    "embedding": embedding,
+                }
+            )
+            return []
+        return []
+
+    async def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
+        normalized = " ".join(sql.split())
+        self._pool.executed_sql.append((normalized, params))
+        self._rows = self._run_statement(normalized, params)
+        self._result_sets = [self._rows]
+        self._result_idx = 0
+
+    async def executemany(
+        self,
+        sql: str,
+        params_seq: Sequence[tuple[Any, ...]],
+        *,
+        returning: bool = False,
+    ) -> None:
+        normalized = " ".join(sql.split())
+        self._pool.executed_sql.append((normalized, tuple(params_seq)))
+        result_sets: list[list[tuple[Any, ...]]] = []
+        for params in params_seq:
+            rows = self._run_statement(normalized, params)
+            if returning:
+                result_sets.append(rows)
+        self._result_sets = result_sets
+        self._result_idx = 0
+        self._rows = result_sets[0] if result_sets else []
+
+    def nextset(self) -> bool | None:
+        if self._result_idx + 1 < len(self._result_sets):
+            self._result_idx += 1
+            self._rows = self._result_sets[self._result_idx]
+            return True
+        self._rows = []
+        return None
 
     async def fetchall(self) -> list[tuple[Any, ...]]:
         return list(self._rows)
@@ -788,13 +872,15 @@ class _InMemoryStagingConnection:
         return _InMemoryStagingCursor(self._pool)
 
     async def commit(self) -> None:
-        return None
+        self._pool.commit_count += 1
 
 
 class _InMemoryStagingPool:
     def __init__(self) -> None:
         self.staging_rows: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+        self.chunk_rows: list[dict[str, Any]] = []
         self.executed_sql: list[tuple[str, tuple[Any, ...] | None]] = []
+        self.commit_count: int = 0
 
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[_InMemoryStagingConnection]:
@@ -1369,21 +1455,20 @@ class TestStreamingIngestIsolationAndProgress:
                 super().__init__(*args, **kwargs)
                 self._persist_calls = 0
 
-            async def _persist_indexed_page(
+            async def _persist_indexed_batch(
                 self,
-                page: CleanedPage,
-                chunks: Sequence[VerifiedChunk],
-                vectors: Sequence[Sequence[float]],
-            ) -> StagingId:
+                batch: Sequence[_IndexedPageWrite],
+            ) -> list[StagingId]:
                 self._persist_calls += 1
                 if self._persist_calls > 1:
                     raise RuntimeError("persist failed mid-document")
-                return await super()._persist_indexed_page(page, chunks, vectors)
+                return await super()._persist_indexed_batch(batch)
 
         corpus = _FailAfterFirstPersist(
             pool,
             _FakeEmbedProvider(),
             extractor=_MapPdfExtractor(pages_by_doc),
+            persist_batch_pages=1,
         )
         report = await corpus.ingest(
             [
@@ -1518,3 +1603,92 @@ class TestStreamingIngestIsolationAndProgress:
 
         with pytest.raises(ParserUnavailableError):
             await corpus.ingest([_sample_source()], continue_on_error=True)
+
+    async def test_batched_indexed_persistence_commits_in_batches_and_registers_dedup(
+        self,
+    ) -> None:
+        pool = _InMemoryStagingPool()
+        page_texts = [
+            f"Financial segment {idx} reported distinct operating cash flows and capital expenditure metrics."
+            for idx in range(1, 6)
+        ]
+        pages_by_doc = {
+            "doc_batch": [
+                ExtractedRawPage(page_number=idx, markdown=text, parser_used="docling")
+                for idx, text in enumerate(page_texts, start=1)
+            ],
+            "doc_dups": [
+                ExtractedRawPage(page_number=1, markdown=page_texts[0], parser_used="docling"),
+                ExtractedRawPage(page_number=2, markdown=page_texts[4], parser_used="docling"),
+            ],
+        }
+        corpus = Corpus(
+            pool,
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+            persist_batch_pages=3,
+        )
+
+        report = await corpus.ingest(
+            [
+                PdfSource(
+                    doc_id=DocId("doc_batch"),
+                    domain=DomainId("finance"),
+                    raw_bytes=b"%PDF-batch-1",
+                )
+            ]
+        )
+
+        assert report.total_indexed_pages == 5
+        assert report.documents[0].chunks_written == 5
+        assert len(pool.staging_rows) == 5
+        assert len(pool.chunk_rows) == 5
+        assert pool.commit_count == 2
+
+        dup_report = await corpus.ingest(
+            [
+                PdfSource(
+                    doc_id=DocId("doc_dups"),
+                    domain=DomainId("finance"),
+                    raw_bytes=b"%PDF-batch-2",
+                )
+            ]
+        )
+        assert dup_report.total_indexed_pages == 0
+        assert dup_report.total_quarantined_pages == 2
+        assert dup_report.documents[0].quarantine_breakdown == {
+            QuarantineReason.EXACT_DUPLICATE: 2
+        }
+        assert pool.commit_count == 3
+
+    async def test_batched_quarantine_persistence_commits_multiple_pages_in_one_transaction(
+        self,
+    ) -> None:
+        pool = _InMemoryStagingPool()
+        pages_by_doc = {
+            "doc_quarantined": [
+                ExtractedRawPage(page_number=1, markdown="short", parser_used="docling"),
+                ExtractedRawPage(page_number=2, markdown="   ", parser_used="docling"),
+                ExtractedRawPage(page_number=3, markdown="tiny", parser_used="docling"),
+            ]
+        }
+        corpus = Corpus(
+            pool,
+            _FakeEmbedProvider(),
+            extractor=_MapPdfExtractor(pages_by_doc),
+        )
+
+        report = await corpus.ingest(
+            [
+                PdfSource(
+                    doc_id=DocId("doc_quarantined"),
+                    domain=DomainId("finance"),
+                    raw_bytes=b"%PDF-quarantine-batch",
+                )
+            ]
+        )
+
+        assert report.total_indexed_pages == 0
+        assert report.total_quarantined_pages == 3
+        assert len(pool.staging_rows) == 3
+        assert pool.commit_count == 1

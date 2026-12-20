@@ -156,6 +156,7 @@ async def _run_ingest(
             parse_cache_dir=resolved_cache_dir,
             allow_fallback_parser=allow_fallback_parser,
             visual_describer=visual_describer,
+            persist_batch_pages=settings.ingest_persist_batch_pages,
         )
         await corpus.ensure_ready()
         report = await corpus.ingest(

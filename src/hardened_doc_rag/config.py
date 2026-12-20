@@ -44,6 +44,8 @@ class AppSettings(BaseSettings):
     embedding_base_url: str | None = Field(default=None)
     embedding_model: str = Field(default="qwen/qwen3-embedding-8b")
     embedding_dimensions: int = Field(default=VECTOR_DIMENSIONS)
+    embed_batch_size: int = Field(default=64, ge=1, le=512)
+    embed_concurrency: int = Field(default=4, ge=1, le=32)
 
     # Optional VLM endpoint for chart/figure extraction on image-bearing pages
     vlm_api_key: str | None = Field(default=None)
@@ -79,6 +81,7 @@ class AppSettings(BaseSettings):
 
     # Optional disk cache for extracted PDF Markdown pages (avoids re-running Docling)
     parse_cache_dir: str | None = Field(default=None)
+    ingest_persist_batch_pages: int = Field(default=32, ge=1, le=256)
 
     # Deterministic refusal gate thresholds
     min_dense_similarity: float = Field(

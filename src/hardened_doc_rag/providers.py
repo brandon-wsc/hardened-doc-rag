@@ -196,6 +196,7 @@ class OpenAIModelProvider:
         embedding_api_key: str | None = None,
         embedding_base_url: str | None = None,
         embed_batch_size: int = 64,
+        embed_concurrency: int = 4,
         embed_max_retries: int = 5,
         embed_retry_base_seconds: float = 1.0,
         timeout_seconds: float = 60.0,
@@ -210,7 +211,8 @@ class OpenAIModelProvider:
         self._llm_model = llm_model
         self._embedding_model = embedding_model
         self._dimensions = dimensions
-        self._embed_batch_size = embed_batch_size
+        self._embed_batch_size = max(1, embed_batch_size)
+        self._embed_concurrency = max(1, embed_concurrency)
         self._embed_max_retries = max(0, embed_max_retries)
         self._embed_retry_base_seconds = embed_retry_base_seconds
         self._max_tokens = max_tokens
@@ -254,6 +256,7 @@ class OpenAIModelProvider:
         sibling._embedding_model = self._embedding_model
         sibling._dimensions = self._dimensions
         sibling._embed_batch_size = self._embed_batch_size
+        sibling._embed_concurrency = self._embed_concurrency
         sibling._embed_max_retries = self._embed_max_retries
         sibling._embed_retry_base_seconds = self._embed_retry_base_seconds
         sibling._max_tokens = self._max_tokens
@@ -304,11 +307,24 @@ class OpenAIModelProvider:
         if not texts:
             return []
 
-        vectors: list[Vector] = []
-        for start in range(0, len(texts), self._embed_batch_size):
-            batch = list(texts[start : start + self._embed_batch_size])
-            vectors.extend(await self._embed_batch_with_retry(batch))
-        return vectors
+        batches = [
+            list(texts[start : start + self._embed_batch_size])
+            for start in range(0, len(texts), self._embed_batch_size)
+        ]
+        if len(batches) <= 1 or self._embed_concurrency <= 1:
+            vectors: list[Vector] = []
+            for batch in batches:
+                vectors.extend(await self._embed_batch_with_retry(batch))
+            return vectors
+
+        sem = asyncio.Semaphore(self._embed_concurrency)
+
+        async def _run_batch(batch: list[str]) -> list[Vector]:
+            async with sem:
+                return await self._embed_batch_with_retry(batch)
+
+        batch_results = await asyncio.gather(*(_run_batch(batch) for batch in batches))
+        return [vec for batch_vecs in batch_results for vec in batch_vecs]
 
     def _build_stream_kwargs(
         self,
@@ -461,6 +477,8 @@ def make_provider(settings: AppSettings) -> OpenAIModelProvider:
         dimensions=settings.embedding_dimensions,
         embedding_api_key=settings.resolved_embedding_api_key,
         embedding_base_url=settings.resolved_embedding_base_url,
+        embed_batch_size=settings.embed_batch_size,
+        embed_concurrency=settings.embed_concurrency,
         timeout_seconds=settings.llm_timeout_seconds,
         max_tokens=settings.llm_max_tokens,
         disable_reasoning=settings.disable_reasoning_tokens,
@@ -489,6 +507,8 @@ def make_judge_provider(settings: AppSettings) -> OpenAIModelProvider:
         dimensions=settings.embedding_dimensions,
         embedding_api_key=settings.resolved_embedding_api_key,
         embedding_base_url=settings.resolved_embedding_base_url,
+        embed_batch_size=settings.embed_batch_size,
+        embed_concurrency=settings.embed_concurrency,
         timeout_seconds=settings.llm_timeout_seconds,
         max_tokens=settings.llm_max_tokens,
         disable_reasoning=False,
