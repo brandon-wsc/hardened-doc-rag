@@ -1,9 +1,10 @@
-"""Typer CLI entry point (`hardened-rag ingest | eval | serve`)."""
+"""Typer CLI entry point (`hardened-rag preparse | ingest | rebuild-index | eval | serve`)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import pathlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Annotated, Any
@@ -12,7 +13,16 @@ import typer
 import uvicorn
 
 from hardened_doc_rag.config import AppSettings
-from hardened_doc_rag.corpus import Corpus, ParserUnavailableError, PdfReadFailure
+from hardened_doc_rag.corpus import (
+    HNSW_VECTOR_INDEX_NAME,
+    Corpus,
+    HnswIndexMode,
+    ParserUnavailableError,
+    PdfReadFailure,
+    preparse_pdfs,
+    rebuild_vector_index,
+    validate_maintenance_work_mem,
+)
 from hardened_doc_rag.eval_harness import (
     UNIDOC_DOMAINS,
     BenchmarkComparison,
@@ -140,13 +150,21 @@ async def _run_ingest(
     total_documents: int | None = None,
     continue_on_error: bool = True,
     on_progress: Callable[[str], None] | None = None,
+    hnsw_index: HnswIndexMode = HnswIndexMode.KEEP,
+    maintenance_work_mem: str | None = None,
     settings: AppSettings,
 ) -> dict[str, Any]:
+    validated_mem = (
+        validate_maintenance_work_mem(maintenance_work_mem)
+        if maintenance_work_mem is not None
+        else None
+    )
     provider = make_provider(settings)
     visual_describer = make_visual_describer(settings) if enable_vlm else None
     resolved_cache_dir = parse_cache_dir or (
         pathlib.Path(settings.parse_cache_dir) if settings.parse_cache_dir else None
     )
+    hnsw_summary: dict[str, Any] | None = None
     async with make_db_pool(settings.database_url, max_size=8, server=False) as pool:
         corpus = Corpus(
             pool,
@@ -158,14 +176,46 @@ async def _run_ingest(
             visual_describer=visual_describer,
             persist_batch_pages=settings.ingest_persist_batch_pages,
         )
-        await corpus.ensure_ready()
-        report = await corpus.ingest(
-            sources,
-            force_reingest=force,
-            continue_on_error=continue_on_error,
-            on_progress=on_progress,
-            total_documents=total_documents,
-        )
+        create_vector_index = hnsw_index == HnswIndexMode.KEEP
+        await corpus.ensure_ready(create_vector_index=create_vector_index)
+        if hnsw_index in (HnswIndexMode.DEFER, HnswIndexMode.SKIP):
+            dropped = await corpus.drop_vector_index()
+            if on_progress is not None:
+                state = "dropped" if dropped else "not present"
+                on_progress(
+                    f"HNSW index ({HNSW_VECTOR_INDEX_NAME}) {state} for --hnsw-index {hnsw_index.value}."
+                )
+        try:
+            report = await corpus.ingest(
+                sources,
+                force_reingest=force,
+                continue_on_error=continue_on_error,
+                on_progress=on_progress,
+                total_documents=total_documents,
+            )
+        except Exception:
+            if hnsw_index != HnswIndexMode.KEEP and on_progress is not None:
+                on_progress(
+                    "Note: HNSW vector index is dropped; run `hardened-rag rebuild-index` to restore it."
+                )
+            raise
+
+        if hnsw_index == HnswIndexMode.DEFER:
+            if on_progress is not None:
+                on_progress(f"Rebuilding HNSW index ({HNSW_VECTOR_INDEX_NAME})...")
+            rebuild_res = await corpus.rebuild_vector_index(maintenance_work_mem=validated_mem)
+            hnsw_summary = {
+                "mode": HnswIndexMode.DEFER.value,
+                "index_name": rebuild_res.index_name,
+                "status": rebuild_res.status,
+                "maintenance_work_mem": rebuild_res.maintenance_work_mem,
+                "elapsed_seconds": rebuild_res.elapsed_seconds,
+            }
+        elif hnsw_index == HnswIndexMode.SKIP:
+            hnsw_summary = {
+                "mode": HnswIndexMode.SKIP.value,
+                "status": "dropped",
+            }
 
     documents_payload: list[dict[str, Any]] = []
     for doc in report.documents:
@@ -183,7 +233,7 @@ async def _run_ingest(
             entry["error"] = doc.error
         documents_payload.append(entry)
 
-    return {
+    payload: dict[str, Any] = {
         "profile": report.profile.value,
         "total_documents": len(report.documents),
         "total_indexed_pages": report.total_indexed_pages,
@@ -191,6 +241,32 @@ async def _run_ingest(
         "total_failed_documents": report.failed_documents,
         "parser_breakdown": report.parser_breakdown,
         "documents": documents_payload,
+    }
+    if hnsw_summary is not None:
+        payload["hnsw_index"] = hnsw_summary
+    return payload
+
+
+async def _run_rebuild_index(
+    *,
+    maintenance_work_mem: str | None,
+    concurrently: bool,
+    force: bool,
+    settings: AppSettings,
+) -> dict[str, Any]:
+    async with make_db_pool(settings.database_url, max_size=2, server=False) as pool:
+        result = await rebuild_vector_index(
+            pool,
+            maintenance_work_mem=maintenance_work_mem,
+            concurrently=concurrently,
+            force=force,
+        )
+    return {
+        "index_name": result.index_name,
+        "status": result.status,
+        "concurrently": result.concurrently,
+        "maintenance_work_mem": result.maintenance_work_mem,
+        "elapsed_seconds": result.elapsed_seconds,
     }
 
 
@@ -204,7 +280,7 @@ def _clear_existing_output(value: pathlib.Path | None) -> pathlib.Path | None:
 def _write_failures_manifest(
     failures_output: pathlib.Path,
     *,
-    domain: str,
+    domain: str | None = None,
     documents: Sequence[Mapping[str, Any]],
 ) -> None:
     failed_docs = [doc for doc in documents if doc.get("error")]
@@ -212,17 +288,122 @@ def _write_failures_manifest(
         failures_output.unlink(missing_ok=True)
         return
     failures_output.parent.mkdir(parents=True, exist_ok=True)
-    lines = [
-        json.dumps(
-            {
-                "doc_id": doc["doc_id"],
-                "domain": domain,
-                "error": doc["error"],
-            }
-        )
-        for doc in failed_docs
-    ]
+    lines: list[str] = []
+    for doc in failed_docs:
+        entry: dict[str, Any] = {"doc_id": doc["doc_id"]}
+        if domain is not None:
+            entry["domain"] = domain
+        entry["error"] = doc["error"]
+        lines.append(json.dumps(entry))
     failures_output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@app.command()
+def preparse(
+    path: Annotated[
+        pathlib.Path, typer.Argument(help="PDF file or directory of PDFs to pre-parse with Docling.")
+    ],
+    parse_cache_dir: Annotated[
+        pathlib.Path | None,
+        typer.Option(
+            "--parse-cache-dir",
+            help="Directory to cache extracted PDF page Markdown by file SHA-256 (falls back to PARSE_CACHE_DIR).",
+        ),
+    ] = None,
+    workers: Annotated[
+        int,
+        typer.Option(
+            "--workers",
+            min=1,
+            help="Number of parallel CPU worker processes for Docling parsing.",
+        ),
+    ] = max(1, min(4, os.cpu_count() or 1)),
+    recursive: Annotated[
+        bool,
+        typer.Option(
+            "--recursive/--no-recursive",
+            help="Recursively scan subdirectories for PDF files.",
+        ),
+    ] = True,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-parse PDFs even if already present in the parse cache."),
+    ] = False,
+    continue_on_error: Annotated[
+        bool,
+        typer.Option(
+            "--continue-on-error/--fail-fast",
+            help="Isolate per-document failures instead of aborting the batch.",
+        ),
+    ] = True,
+    failures_output: Annotated[
+        pathlib.Path | None,
+        typer.Option(
+            "--failures-output",
+            help="Optional JSONL file path to write failed document entries.",
+            callback=_clear_existing_output,
+        ),
+    ] = None,
+) -> None:
+    """Pre-parse PDFs in parallel with Docling into the content-addressed parse cache."""
+    settings = AppSettings()
+    resolved_cache_dir = parse_cache_dir or (
+        pathlib.Path(settings.parse_cache_dir) if settings.parse_cache_dir else None
+    )
+    if resolved_cache_dir is None:
+        typer.echo(
+            "Error: --parse-cache-dir (or PARSE_CACHE_DIR env var) is required for preparse.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        pdf_paths = discover_pdf_paths(path, recursive=recursive)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    try:
+        report = preparse_pdfs(
+            pdf_paths,
+            cache_dir=resolved_cache_dir,
+            workers=workers,
+            force=force,
+            continue_on_error=continue_on_error,
+            on_progress=lambda msg: typer.echo(msg, err=True),
+        )
+    except (ParserUnavailableError, RuntimeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    documents_payload: list[dict[str, Any]] = []
+    for doc in report.documents:
+        entry: dict[str, Any] = {
+            "doc_id": str(doc.doc_id),
+            "source_path": doc.source_path,
+            "status": doc.status,
+            "page_count": doc.page_count,
+        }
+        if doc.file_sha256 is not None:
+            entry["file_sha256"] = str(doc.file_sha256)
+        if doc.error is not None:
+            entry["error"] = doc.error
+        documents_payload.append(entry)
+
+    if failures_output is not None:
+        _write_failures_manifest(failures_output, documents=documents_payload)
+
+    summary: dict[str, Any] = {
+        "cache_dir": report.cache_dir,
+        "workers": report.workers,
+        "total_documents": report.total_documents,
+        "parsed_documents": report.parsed_documents,
+        "cached_documents": report.cached_documents,
+        "failed_documents": report.failed_documents,
+        "total_pages": report.total_pages,
+        "documents": documents_payload,
+    }
+    typer.echo(json.dumps(summary, indent=2))
 
 
 @app.command()
@@ -278,8 +459,33 @@ def ingest(
             callback=_clear_existing_output,
         ),
     ] = None,
+    hnsw_index: Annotated[
+        HnswIndexMode,
+        typer.Option(
+            "--hnsw-index",
+            help=(
+                "keep: maintain HNSW index during ingest; "
+                "defer: drop before ingest and rebuild after; "
+                "skip: drop and leave dropped until `hardened-rag rebuild-index`."
+            ),
+        ),
+    ] = HnswIndexMode.KEEP,
+    maintenance_work_mem: Annotated[
+        str | None,
+        typer.Option(
+            "--maintenance-work-mem",
+            help="Optional PostgreSQL maintenance_work_mem when rebuilding HNSW index in defer mode, e.g. 512MB.",
+        ),
+    ] = None,
 ) -> None:
     """Parse, quarantine, chunk, dedup, embed, and index PDFs into PostgreSQL."""
+    if maintenance_work_mem is not None:
+        try:
+            maintenance_work_mem = validate_maintenance_work_mem(maintenance_work_mem)
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
     try:
         pdf_paths = discover_pdf_paths(path, recursive=recursive)
     except (FileNotFoundError, ValueError) as exc:
@@ -298,10 +504,12 @@ def ingest(
                 total_documents=len(pdf_paths),
                 continue_on_error=continue_on_error,
                 on_progress=lambda msg: typer.echo(msg, err=True),
+                hnsw_index=hnsw_index,
+                maintenance_work_mem=maintenance_work_mem,
                 settings=AppSettings(),
             )
         )
-    except (ParserUnavailableError, ProviderError, OSError) as exc:
+    except (ParserUnavailableError, ProviderError, ValueError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -310,6 +518,13 @@ def ingest(
             failures_output,
             domain=domain,
             documents=summary.get("documents", []),
+        )
+
+    if hnsw_index == HnswIndexMode.SKIP:
+        typer.echo(
+            "Note: HNSW vector index was left dropped (--hnsw-index skip). "
+            "Run `hardened-rag rebuild-index` after bulk ingest completes.",
+            err=True,
         )
 
     parser_breakdown: dict[str, int] = summary.get("parser_breakdown", {})
@@ -324,6 +539,54 @@ def ingest(
             "instead of Docling (not written to parse cache).",
             err=True,
         )
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command(name="rebuild-index")
+def rebuild_index(
+    maintenance_work_mem: Annotated[
+        str | None,
+        typer.Option(
+            "--maintenance-work-mem",
+            help="Optional PostgreSQL maintenance_work_mem for the HNSW index build, e.g. 512MB.",
+        ),
+    ] = None,
+    concurrently: Annotated[
+        bool,
+        typer.Option(
+            "--concurrently/--no-concurrently",
+            help="Build the HNSW index with CREATE INDEX CONCURRENTLY.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Drop and rebuild the HNSW index even if it already exists and is valid.",
+        ),
+    ] = False,
+) -> None:
+    """Build or rebuild the PostgreSQL halfvec HNSW vector index on document_chunks."""
+    if maintenance_work_mem is not None:
+        try:
+            maintenance_work_mem = validate_maintenance_work_mem(maintenance_work_mem)
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    try:
+        summary = asyncio.run(
+            _run_rebuild_index(
+                maintenance_work_mem=maintenance_work_mem,
+                concurrently=concurrently,
+                force=force,
+                settings=AppSettings(),
+            )
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
     typer.echo(json.dumps(summary, indent=2))
 
 

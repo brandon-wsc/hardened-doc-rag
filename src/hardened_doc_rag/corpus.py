@@ -8,10 +8,12 @@ Pure domain transforms are exported for direct, mock-free unit testing.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import io
 import json
 import logging
+import multiprocessing
 import os
 import re
 import struct
@@ -20,8 +22,9 @@ from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence, Sized
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from datasketch import MinHash, MinHashLSH
@@ -56,6 +59,7 @@ from hardened_doc_rag.types import (
 )
 
 __all__ = [
+    "HNSW_VECTOR_INDEX_NAME",
     "Corpus",
     "CorpusStatusSummary",
     "DiskCachedPdfExtractor",
@@ -63,13 +67,18 @@ __all__ = [
     "DocumentIngestStatus",
     "ExtractedRawPage",
     "HeadingBlock",
+    "HnswIndexMode",
     "IngestReport",
     "MarkdownBlock",
     "ParserUnavailableError",
     "PdfReadFailure",
+    "PreparseDocumentResult",
+    "PreparseReport",
+    "PreparseStatus",
     "ProseBlock",
     "QuarantineRecord",
     "TableBlock",
+    "VectorIndexRebuildResult",
     "build_dense_retrieval_sql",
     "build_hybrid_retrieval_sql",
     "build_lexical_tsquery",
@@ -79,14 +88,18 @@ __all__ = [
     "compact_markdown_table",
     "compute_sha256",
     "deserialize_minhash",
+    "drop_vector_index",
     "evaluate_post_rerank_gate",
     "evaluate_refusal_gate",
     "has_image_placeholders",
     "inspect_page",
     "merge_visual_description",
     "parse_markdown_blocks",
+    "preparse_pdfs",
+    "rebuild_vector_index",
     "select_adjacent_page_targets",
     "serialize_minhash",
+    "validate_maintenance_work_mem",
 ]
 
 MINHASH_NUM_PERM = 128
@@ -117,11 +130,95 @@ _LEXICAL_STOPWORDS = frozenset(
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
 _HNSW_ITERATIVE_SCAN_SQL = "SET LOCAL hnsw.iterative_scan = relaxed_order"
+HNSW_VECTOR_INDEX_NAME = "idx_chunks_embedding_hnsw"
+_MAINTENANCE_WORK_MEM_RE = re.compile(r"^[1-9][0-9]{0,5}(?:kB|MB|GB|TB)$")
+_HNSW_CREATE_INDEX_DDL_RE = re.compile(
+    r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_chunks_embedding_hnsw\b[^;]*;",
+    re.IGNORECASE | re.DOTALL,
+)
+_INDEX_STATUS_SQL = """
+SELECT i.indisvalid
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_index i ON i.indexrelid = c.oid
+WHERE n.nspname = current_schema()
+  AND c.relname = %s
+"""
 logger = logging.getLogger(__name__)
 
 
 class ParserUnavailableError(RuntimeError):
     """Raised when Docling is required for PDF extraction but is not installed."""
+
+
+class HnswIndexMode(StrEnum):
+    """Lifecycle mode for the PostgreSQL HNSW vector index during bulk ingest."""
+
+    KEEP = "keep"
+    DEFER = "defer"
+    SKIP = "skip"
+
+
+@dataclass(frozen=True, slots=True)
+class VectorIndexRebuildResult:
+    index_name: str
+    status: Literal["rebuilt", "already_valid"]
+    concurrently: bool
+    maintenance_work_mem: str | None
+    elapsed_seconds: float
+
+
+PreparseStatus = Literal["parsed", "cached", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparseDocumentResult:
+    doc_id: DocId
+    source_path: str
+    status: PreparseStatus
+    file_sha256: Sha256Hex | None = None
+    page_count: int = 0
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparseReport:
+    cache_dir: str
+    workers: int
+    documents: tuple[PreparseDocumentResult, ...]
+
+    @property
+    def total_documents(self) -> int:
+        return len(self.documents)
+
+    @property
+    def parsed_documents(self) -> int:
+        return sum(1 for d in self.documents if d.status == "parsed")
+
+    @property
+    def cached_documents(self) -> int:
+        return sum(1 for d in self.documents if d.status == "cached")
+
+    @property
+    def failed_documents(self) -> int:
+        return sum(1 for d in self.documents if d.status == "failed")
+
+    @property
+    def total_pages(self) -> int:
+        return sum(d.page_count for d in self.documents)
+
+
+def validate_maintenance_work_mem(value: str) -> str:
+    cleaned = value.strip()
+    if not _MAINTENANCE_WORK_MEM_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid maintenance_work_mem {value!r}; expected a positive size like '256MB' or '1GB'"
+        )
+    return cleaned
+
+
+def _strip_hnsw_index_ddl(ddl: str) -> str:
+    return _HNSW_CREATE_INDEX_DDL_RE.sub("", ddl)
 
 
 def _build_filter_where(profile: ProfileName, filters: SearchFilter) -> tuple[str, list[Any]]:
@@ -1343,6 +1440,233 @@ class DiskCachedPdfExtractor:
         return pages
 
 
+_WORKER_DOCLING_EXTRACTOR: _DoclingWithFallbackExtractor | None = None
+
+
+def _preparse_single_pdf_worker(
+    pdf_path_str: str,
+    cache_dir_str: str,
+    force: bool,
+) -> PreparseDocumentResult:
+    """Process-pool worker that runs Docling synchronously and writes canonical cache JSON."""
+    global _WORKER_DOCLING_EXTRACTOR
+    pdf_path = Path(pdf_path_str)
+    cache_dir = Path(cache_dir_str)
+    doc_id = DocId(pdf_path.stem)
+
+    try:
+        raw_bytes = pdf_path.read_bytes()
+    except OSError as exc:
+        return PreparseDocumentResult(
+            doc_id=doc_id,
+            source_path=pdf_path_str,
+            status="failed",
+            error=_format_exception(exc),
+        )
+
+    file_sha = compute_sha256(raw_bytes)
+    if _WORKER_DOCLING_EXTRACTOR is None:
+        _WORKER_DOCLING_EXTRACTOR = _DoclingWithFallbackExtractor(allow_fallback=False)
+    cache = DiskCachedPdfExtractor(cache_dir, inner=_WORKER_DOCLING_EXTRACTOR, allow_fallback=False)
+    cache_path = cache._cache_path(file_sha)
+
+    if not force:
+        cached = cache._load_cached(cache_path)
+        if cached is not None:
+            return PreparseDocumentResult(
+                doc_id=doc_id,
+                source_path=pdf_path_str,
+                status="cached",
+                file_sha256=file_sha,
+                page_count=len(cached),
+            )
+
+    source = PdfSource(
+        doc_id=doc_id,
+        domain=DomainId("preparse"),
+        raw_bytes=raw_bytes,
+        source_name=pdf_path.name,
+    )
+    try:
+        pages = _WORKER_DOCLING_EXTRACTOR._extract_with_docling(source)
+        if not _is_canonical_docling_pages(pages):
+            raise ValueError("Extractor returned non-canonical Docling pages")
+        cache._write_cached(cache_path, doc_id=doc_id, file_sha256=file_sha, pages=pages)
+    except ParserUnavailableError:
+        raise
+    except Exception as exc:
+        return PreparseDocumentResult(
+            doc_id=doc_id,
+            source_path=pdf_path_str,
+            status="failed",
+            file_sha256=file_sha,
+            error=_format_exception(exc),
+        )
+
+    return PreparseDocumentResult(
+        doc_id=doc_id,
+        source_path=pdf_path_str,
+        status="parsed",
+        file_sha256=file_sha,
+        page_count=len(pages),
+    )
+
+
+def _format_preparse_progress(
+    *,
+    done: int,
+    total: int,
+    result: PreparseDocumentResult,
+    parsed_total: int,
+    cached_total: int,
+    failed_total: int,
+    pages_total: int,
+    elapsed_seconds: float,
+) -> str:
+    if result.status == "failed":
+        doc_state = f"failed ({result.error})"
+    else:
+        doc_state = f"{result.status} pages={result.page_count}"
+    eta_part = ""
+    if total > 0 and done > 0:
+        eta_seconds = (elapsed_seconds / done) * max(0, total - done)
+        eta_part = f" eta={_format_duration(eta_seconds)}"
+    return (
+        f"[{done}/{total}] {result.doc_id} {doc_state} | "
+        f"totals: parsed={parsed_total} cached={cached_total} "
+        f"failed={failed_total} pages={pages_total} | "
+        f"elapsed={_format_duration(elapsed_seconds)}{eta_part}"
+    )
+
+
+def _precheck_cached_pdf(
+    pdf_path: Path,
+    cache_checker: DiskCachedPdfExtractor,
+) -> PreparseDocumentResult | None:
+    """Return a cached or failed result before spawning workers, or None when parsing is needed."""
+    doc_id = DocId(pdf_path.stem)
+    try:
+        raw_bytes = pdf_path.read_bytes()
+    except OSError as exc:
+        return PreparseDocumentResult(
+            doc_id=doc_id,
+            source_path=str(pdf_path),
+            status="failed",
+            error=_format_exception(exc),
+        )
+    file_sha = compute_sha256(raw_bytes)
+    cached = cache_checker._load_cached(cache_checker._cache_path(file_sha))
+    if cached is None:
+        return None
+    return PreparseDocumentResult(
+        doc_id=doc_id,
+        source_path=str(pdf_path),
+        status="cached",
+        file_sha256=file_sha,
+        page_count=len(cached),
+    )
+
+
+def _execute_preparse_pending(
+    pending: Sequence[tuple[int, Path]],
+    *,
+    cache_dir: Path,
+    workers: int,
+    force: bool,
+    worker_fn: Callable[[str, str, bool], PreparseDocumentResult],
+    record_result: Callable[[int, PreparseDocumentResult], None],
+) -> None:
+    if not pending:
+        return
+    if workers <= 1 or len(pending) == 1:
+        for idx, pdf_path in pending:
+            record_result(idx, worker_fn(str(pdf_path), str(cache_dir), force))
+        return
+
+    pool_workers = min(workers, len(pending))
+    mp_ctx = multiprocessing.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=pool_workers,
+        mp_context=mp_ctx,
+    ) as executor:
+        future_to_idx = {
+            executor.submit(worker_fn, str(pdf_path), str(cache_dir), force): idx
+            for idx, pdf_path in pending
+        }
+        try:
+            for future in concurrent.futures.as_completed(future_to_idx):
+                record_result(future_to_idx[future], future.result())
+        except BaseException:
+            for fut in future_to_idx:
+                fut.cancel()
+            raise
+
+
+def preparse_pdfs(
+    pdf_paths: Sequence[Path],
+    cache_dir: Path,
+    *,
+    workers: int = 1,
+    force: bool = False,
+    continue_on_error: bool = True,
+    on_progress: Callable[[str], None] | None = None,
+    worker_fn: Callable[[str, str, bool], PreparseDocumentResult] = _preparse_single_pdf_worker,
+) -> PreparseReport:
+    """Populate the content-addressed Docling parse cache across CPU workers."""
+    resolved_workers = max(1, workers)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    total = len(pdf_paths)
+    results: list[PreparseDocumentResult | None] = [None] * total
+    pending: list[tuple[int, Path]] = []
+
+    counts = {"done": 0, "parsed": 0, "cached": 0, "failed": 0, "pages": 0}
+    started_at = time.monotonic()
+
+    def _record_result(idx: int, res: PreparseDocumentResult) -> None:
+        results[idx] = res
+        counts["done"] += 1
+        counts[res.status] += 1
+        counts["pages"] += res.page_count
+        if on_progress is not None:
+            on_progress(
+                _format_preparse_progress(
+                    done=counts["done"],
+                    total=total,
+                    result=res,
+                    parsed_total=counts["parsed"],
+                    cached_total=counts["cached"],
+                    failed_total=counts["failed"],
+                    pages_total=counts["pages"],
+                    elapsed_seconds=time.monotonic() - started_at,
+                )
+            )
+        if not continue_on_error and res.status == "failed":
+            raise RuntimeError(f"Failed to preparse {res.doc_id}: {res.error}")
+
+    cache_checker = DiskCachedPdfExtractor(cache_dir, allow_fallback=False)
+    for idx, pdf_path in enumerate(pdf_paths):
+        prechecked = None if force else _precheck_cached_pdf(pdf_path, cache_checker)
+        if prechecked is not None:
+            _record_result(idx, prechecked)
+        else:
+            pending.append((idx, pdf_path))
+
+    _execute_preparse_pending(
+        pending,
+        cache_dir=cache_dir,
+        workers=resolved_workers,
+        force=force,
+        worker_fn=worker_fn,
+        record_result=_record_result,
+    )
+
+    return PreparseReport(
+        cache_dir=str(cache_dir),
+        workers=resolved_workers,
+        documents=tuple(r for r in results if r is not None),
+    )
+
+
 def _render_pdf_page_png(raw_bytes: bytes, page_number: int, *, dpi: int = 150) -> bytes:
     """Render a 1-indexed PDF page to PNG bytes using PyMuPDF."""
     import pymupdf
@@ -1620,12 +1944,33 @@ class Corpus:
             dedup_index.lsh,
         )
 
-    async def ensure_ready(self) -> None:
+    async def ensure_ready(self, *, create_vector_index: bool = True) -> None:
         """Apply schema DDL idempotently."""
         ddl = _SCHEMA_PATH.read_text(encoding="utf-8")
+        if not create_vector_index:
+            ddl = _strip_hnsw_index_ddl(ddl)
         async with self._pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(ddl)
             await conn.commit()
+
+    async def drop_vector_index(self, *, concurrently: bool = False) -> bool:
+        """Drop the HNSW vector index if present so bulk ingest avoids per-row maintenance."""
+        return await drop_vector_index(self._pool, concurrently=concurrently)
+
+    async def rebuild_vector_index(
+        self,
+        *,
+        maintenance_work_mem: str | None = None,
+        concurrently: bool = False,
+        force: bool = False,
+    ) -> VectorIndexRebuildResult:
+        """Build or rebuild the halfvec HNSW vector index on document_chunks."""
+        return await rebuild_vector_index(
+            self._pool,
+            maintenance_work_mem=maintenance_work_mem,
+            concurrently=concurrently,
+            force=force,
+        )
 
     async def ingest(
         self,
@@ -2468,3 +2813,121 @@ class Corpus:
             )
             rows = await cur.fetchall()
         return tuple(DomainId(str(row[0])) for row in rows if row and str(row[0]).strip())
+
+
+async def drop_vector_index(pool: Any, *, concurrently: bool = False) -> bool:
+    """Drop the HNSW vector index if present in the active schema.
+
+    Returns True if the index existed and was dropped, False otherwise.
+    """
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(_INDEX_STATUS_SQL, (HNSW_VECTOR_INDEX_NAME,))
+            row = await cur.fetchone()
+        if row is None:
+            await conn.rollback()
+            return False
+
+        if concurrently:
+            # psycopg3 requires idle transaction state before toggling autocommit.
+            await conn.rollback()
+            await conn.set_autocommit(True)
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {HNSW_VECTOR_INDEX_NAME}")
+            finally:
+                if not getattr(conn, "closed", False):
+                    await conn.set_autocommit(False)
+        else:
+            async with conn.cursor() as cur:
+                await cur.execute(f"DROP INDEX IF EXISTS {HNSW_VECTOR_INDEX_NAME}")
+            await conn.commit()
+    return True
+
+
+async def rebuild_vector_index(
+    pool: Any,
+    *,
+    maintenance_work_mem: str | None = None,
+    concurrently: bool = False,
+    force: bool = False,
+) -> VectorIndexRebuildResult:
+    """Build or rebuild the halfvec HNSW vector index on document_chunks.
+
+    Converges cleanly if a prior CONCURRENTLY build left an invalid index behind.
+    """
+    started_at = time.monotonic()
+    validated_mem = (
+        validate_maintenance_work_mem(maintenance_work_mem)
+        if maintenance_work_mem is not None
+        else None
+    )
+
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(_INDEX_STATUS_SQL, (HNSW_VECTOR_INDEX_NAME,))
+            row = await cur.fetchone()
+
+        exists = row is not None
+        is_valid = bool(row[0]) if row is not None else False
+        if exists and is_valid and not force:
+            await conn.rollback()
+            return VectorIndexRebuildResult(
+                index_name=HNSW_VECTOR_INDEX_NAME,
+                status="already_valid",
+                concurrently=concurrently,
+                maintenance_work_mem=validated_mem,
+                elapsed_seconds=round(time.monotonic() - started_at, 3),
+            )
+
+        concurrently_clause = "CONCURRENTLY " if concurrently else ""
+        create_sql = (
+            f"CREATE INDEX {concurrently_clause}IF NOT EXISTS {HNSW_VECTOR_INDEX_NAME} "
+            f"ON document_chunks USING hnsw ((embedding::halfvec({VECTOR_DIMENSIONS})) halfvec_cosine_ops) "
+            "WITH (m = 16, ef_construction = 64)"
+        )
+
+        if concurrently:
+            # psycopg3 requires idle transaction state before toggling autocommit.
+            await conn.rollback()
+            await conn.set_autocommit(True)
+            try:
+                async with conn.cursor() as cur:
+                    if exists:
+                        await cur.execute(
+                            f"DROP INDEX CONCURRENTLY IF EXISTS {HNSW_VECTOR_INDEX_NAME}"
+                        )
+                    if validated_mem is not None:
+                        await cur.execute(
+                            "SELECT set_config('maintenance_work_mem', %s, false)",
+                            (validated_mem,),
+                        )
+                    await cur.execute(create_sql)
+            finally:
+                if validated_mem is not None and not getattr(conn, "closed", False):
+                    try:
+                        async with conn.cursor() as cur:
+                            await cur.execute("RESET maintenance_work_mem")
+                    except Exception:
+                        await conn.close()
+                if not getattr(conn, "closed", False):
+                    await conn.set_autocommit(False)
+        else:
+            async with conn.cursor() as cur:
+                if exists:
+                    await cur.execute(f"DROP INDEX IF EXISTS {HNSW_VECTOR_INDEX_NAME}")
+                if validated_mem is not None:
+                    await cur.execute(
+                        "SELECT set_config('maintenance_work_mem', %s, true)",
+                        (validated_mem,),
+                    )
+                await cur.execute(create_sql)
+            await conn.commit()
+
+    return VectorIndexRebuildResult(
+        index_name=HNSW_VECTOR_INDEX_NAME,
+        status="rebuilt",
+        concurrently=concurrently,
+        maintenance_work_mem=validated_mem,
+        elapsed_seconds=round(time.monotonic() - started_at, 3),
+    )

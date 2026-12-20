@@ -542,13 +542,13 @@ def make_db_pool(
     # does not raise DuplicatePreparedStatement across pooled backends.
     pool_kwargs: dict[str, Any] = {
         "open": False,
+        "min_size": 0 if server else min(4, max_size),
         "max_size": max_size,
         "kwargs": {"prepare_threshold": None},
     }
     if server:
         # Close idle connections before Neon's 5-minute auto-suspend and
         # replace stale TLS sockets automatically on checkout.
-        pool_kwargs["min_size"] = 0
         pool_kwargs["max_idle"] = 240.0
         pool_kwargs["check"] = AsyncConnectionPool.check_connection
     return AsyncConnectionPool(conninfo=conninfo, **pool_kwargs)

@@ -34,7 +34,16 @@ from hardened_doc_rag.chainlit_ui import (
 from hardened_doc_rag.cli import app as cli_app
 from hardened_doc_rag.cli import discover_pdf_paths, iter_pdf_sources, load_pdf_sources
 from hardened_doc_rag.config import AppSettings
-from hardened_doc_rag.corpus import Corpus, ParserUnavailableError, PdfReadFailure
+from hardened_doc_rag.corpus import (
+    HNSW_VECTOR_INDEX_NAME,
+    Corpus,
+    HnswIndexMode,
+    ParserUnavailableError,
+    PdfReadFailure,
+    PreparseDocumentResult,
+    PreparseReport,
+    VectorIndexRebuildResult,
+)
 from hardened_doc_rag.query_engine import QueryEngine
 from hardened_doc_rag.types import (
     PROFILES,
@@ -890,6 +899,8 @@ class TestCliHelpers:
             total_documents: int | None = None,
             continue_on_error: bool = True,
             on_progress: Any = None,
+            hnsw_index: HnswIndexMode = HnswIndexMode.KEEP,
+            maintenance_work_mem: str | None = None,
             settings: AppSettings,
         ) -> dict[str, Any]:
             _ = (
@@ -901,6 +912,8 @@ class TestCliHelpers:
                 total_documents,
                 continue_on_error,
                 on_progress,
+                hnsw_index,
+                maintenance_work_mem,
                 settings,
             )
             captured["allow_fallback_parser"] = allow_fallback_parser
@@ -1106,9 +1119,20 @@ class TestCliHelpers:
             total_documents: int | None = None,
             continue_on_error: bool = True,
             on_progress: Any = None,
+            hnsw_index: HnswIndexMode = HnswIndexMode.KEEP,
+            maintenance_work_mem: str | None = None,
             settings: AppSettings,
         ) -> dict[str, Any]:
-            _ = (profile, force, parse_cache_dir, enable_vlm, allow_fallback_parser, settings)
+            _ = (
+                profile,
+                force,
+                parse_cache_dir,
+                enable_vlm,
+                allow_fallback_parser,
+                hnsw_index,
+                maintenance_work_mem,
+                settings,
+            )
             captured["is_iterator"] = not isinstance(sources, list)
             captured["total_documents"] = total_documents
             captured["continue_on_error"] = continue_on_error
@@ -1175,6 +1199,248 @@ class TestCliHelpers:
             "error": "ProviderError: 503",
         }
 
+    def test_cli_preparse_happy_path_missing_cache_and_failures_manifest(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdf_ok = tmp_path / "ok.pdf"
+        pdf_bad = tmp_path / "bad.pdf"
+        pdf_ok.write_bytes(b"%PDF-ok")
+        pdf_bad.write_bytes(b"%PDF-bad")
+        cache_dir = tmp_path / "parse_cache"
+        failures_file = tmp_path / "preparse_failures.jsonl"
+
+        monkeypatch.setenv("PARSE_CACHE_DIR", "")
+        runner = CliRunner()
+        missing_cache = runner.invoke(cli_app, ["preparse", str(tmp_path)])
+        assert missing_cache.exit_code == 1
+        assert "--parse-cache-dir" in missing_cache.output
+
+        captured: dict[str, Any] = {}
+
+        def _fake_preparse_pdfs(
+            pdf_paths: Sequence[pathlib.Path],
+            *,
+            cache_dir: pathlib.Path,
+            workers: int = 1,
+            force: bool = False,
+            continue_on_error: bool = True,
+            on_progress: Any = None,
+        ) -> PreparseReport:
+            captured["doc_ids"] = [p.stem for p in pdf_paths]
+            captured["cache_dir"] = cache_dir
+            captured["workers"] = workers
+            captured["force"] = force
+            captured["continue_on_error"] = continue_on_error
+            if on_progress is not None:
+                on_progress("[1/2] bad failed (ValueError: bad pdf)")
+                on_progress("[2/2] ok parsed pages=3")
+            return PreparseReport(
+                cache_dir=str(cache_dir),
+                workers=workers,
+                documents=(
+                    PreparseDocumentResult(
+                        doc_id=DocId("bad"),
+                        source_path=str(pdf_bad),
+                        status="failed",
+                        error="ValueError: bad pdf",
+                    ),
+                    PreparseDocumentResult(
+                        doc_id=DocId("ok"),
+                        source_path=str(pdf_ok),
+                        status="parsed",
+                        page_count=3,
+                    ),
+                ),
+            )
+
+        monkeypatch.setattr(cli_module, "preparse_pdfs", _fake_preparse_pdfs)
+        result = runner.invoke(
+            cli_app,
+            [
+                "preparse",
+                str(tmp_path),
+                "--parse-cache-dir",
+                str(cache_dir),
+                "--workers",
+                "3",
+                "--failures-output",
+                str(failures_file),
+            ],
+        )
+
+        assert result.exit_code == 0
+        assert captured["doc_ids"] == ["bad", "ok"]
+        assert captured["cache_dir"] == cache_dir
+        assert captured["workers"] == 3
+        payload = json.loads(result.stdout)
+        assert payload["parsed_documents"] == 1
+        assert payload["failed_documents"] == 1
+        assert payload["total_pages"] == 3
+
+        lines = failures_file.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 1
+        assert json.loads(lines[0]) == {
+            "doc_id": "bad",
+            "error": "ValueError: bad pdf",
+        }
+
+    def test_cli_ingest_hnsw_modes_and_invalid_maintenance_work_mem(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdf_path = tmp_path / "sample.pdf"
+        pdf_path.write_bytes(b"%PDF-sample")
+        runner = CliRunner()
+
+        bad_mem = runner.invoke(
+            cli_app,
+            [
+                "ingest",
+                str(pdf_path),
+                "--hnsw-index",
+                "defer",
+                "--maintenance-work-mem",
+                "512MB; DROP TABLE document_chunks",
+            ],
+        )
+        assert bad_mem.exit_code == 1
+        assert "Invalid maintenance_work_mem" in bad_mem.output
+
+        captured: dict[str, Any] = {}
+
+        async def _fake_run_ingest(
+            sources: Any,
+            *,
+            profile: ProfileName,
+            force: bool,
+            parse_cache_dir: pathlib.Path | None,
+            enable_vlm: bool,
+            allow_fallback_parser: bool = False,
+            total_documents: int | None = None,
+            continue_on_error: bool = True,
+            on_progress: Any = None,
+            hnsw_index: HnswIndexMode = HnswIndexMode.KEEP,
+            maintenance_work_mem: str | None = None,
+            settings: AppSettings,
+        ) -> dict[str, Any]:
+            _ = (
+                list(sources),
+                profile,
+                force,
+                parse_cache_dir,
+                enable_vlm,
+                allow_fallback_parser,
+                total_documents,
+                continue_on_error,
+                on_progress,
+                settings,
+            )
+            captured["hnsw_index"] = hnsw_index
+            captured["maintenance_work_mem"] = maintenance_work_mem
+            return {
+                "profile": profile.value,
+                "total_documents": 1,
+                "total_indexed_pages": 1,
+                "total_quarantined_pages": 0,
+                "total_failed_documents": 0,
+                "parser_breakdown": {"docling": 1},
+                "documents": [],
+                "hnsw_index": {
+                    "mode": hnsw_index.value,
+                    "status": "rebuilt" if hnsw_index == HnswIndexMode.DEFER else "dropped",
+                },
+            }
+
+        monkeypatch.setattr(cli_module, "_run_ingest", _fake_run_ingest)
+
+        defer_res = runner.invoke(
+            cli_app,
+            [
+                "ingest",
+                str(pdf_path),
+                "--hnsw-index",
+                "defer",
+                "--maintenance-work-mem",
+                "512MB",
+            ],
+        )
+        assert defer_res.exit_code == 0
+        assert captured["hnsw_index"] == HnswIndexMode.DEFER
+        assert captured["maintenance_work_mem"] == "512MB"
+
+        skip_res = runner.invoke(
+            cli_app,
+            ["ingest", str(pdf_path), "--hnsw-index", "skip"],
+        )
+        assert skip_res.exit_code == 0
+        assert captured["hnsw_index"] == HnswIndexMode.SKIP
+        assert "hardened-rag rebuild-index" in skip_res.stderr
+
+    def test_cli_rebuild_index_wiring_does_not_require_api_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        captured: dict[str, Any] = {}
+
+        class _DummyPool:
+            async def __aenter__(self) -> _DummyPool:
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                _ = args
+
+        def _fake_make_db_pool(conninfo: str, *, max_size: int, server: bool) -> _DummyPool:
+            captured["conninfo"] = conninfo
+            captured["max_size"] = max_size
+            captured["server"] = server
+            return _DummyPool()
+
+        async def _fake_rebuild_vector_index(
+            pool: Any,
+            *,
+            maintenance_work_mem: str | None = None,
+            concurrently: bool = False,
+            force: bool = False,
+        ) -> VectorIndexRebuildResult:
+            _ = pool
+            captured["maintenance_work_mem"] = maintenance_work_mem
+            captured["concurrently"] = concurrently
+            captured["force"] = force
+            return VectorIndexRebuildResult(
+                index_name=HNSW_VECTOR_INDEX_NAME,
+                status="rebuilt",
+                concurrently=concurrently,
+                maintenance_work_mem=maintenance_work_mem,
+                elapsed_seconds=0.42,
+            )
+
+        monkeypatch.setattr(cli_module, "make_db_pool", _fake_make_db_pool)
+        monkeypatch.setattr(cli_module, "rebuild_vector_index", _fake_rebuild_vector_index)
+
+        runner = CliRunner()
+        res = runner.invoke(
+            cli_app,
+            [
+                "rebuild-index",
+                "--maintenance-work-mem",
+                "256MB",
+                "--concurrently",
+                "--force",
+            ],
+        )
+
+        assert res.exit_code == 0
+        assert captured["max_size"] == 2
+        assert captured["server"] is False
+        assert captured["maintenance_work_mem"] == "256MB"
+        assert captured["concurrently"] is True
+        assert captured["force"] is True
+        payload = json.loads(res.stdout)
+        assert payload["index_name"] == HNSW_VECTOR_INDEX_NAME
+        assert payload["status"] == "rebuilt"
+        assert payload["concurrently"] is True
+        assert payload["maintenance_work_mem"] == "256MB"
+
 
 class TestDeploymentRuntimeReadiness:
     def test_app_settings_secure_cookies_default_and_env(
@@ -1218,5 +1484,10 @@ class TestDeploymentRuntimeReadiness:
 
         cli_pool = make_db_pool(conninfo, max_size=12, server=False)
         assert cli_pool.kwargs == {"prepare_threshold": None}
+        assert cli_pool.min_size == 4
         assert cli_pool.max_size == 12
         assert cli_pool._check is None
+
+        small_cli_pool = make_db_pool(conninfo, max_size=2, server=False)
+        assert small_cli_pool.min_size == 2
+        assert small_cli_pool.max_size == 2
