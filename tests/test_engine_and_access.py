@@ -2214,3 +2214,91 @@ class TestOpenAIProviderEmbedRetries:
         assert exc_info.value.retryable is False
         assert attempts == 1
         assert sleeps == []
+
+    async def test_embed_runs_batches_concurrently_and_preserves_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = OpenAIModelProvider(
+            api_key="sk-test",
+            base_url="https://api.example.com/v1",
+            llm_model="gpt-4o-mini",
+            embedding_model="text-embedding-3-small",
+            dimensions=2,
+            embed_batch_size=2,
+            embed_concurrency=2,
+        )
+        sibling = provider.with_model("gpt-4o")
+        assert sibling._embed_concurrency == 2
+        assert sibling._embed_batch_size == 2
+
+        in_flight = 0
+        max_in_flight = 0
+        batch0_started = asyncio.Event()
+        batch1_done = asyncio.Event()
+
+        async def _fake_create(**kwargs: Any) -> Any:
+            nonlocal in_flight, max_in_flight
+            batch: list[str] = kwargs["input"]
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if batch[0] == "t0":
+                    batch0_started.set()
+                    await batch1_done.wait()
+                elif batch[0] == "t2":
+                    await batch0_started.wait()
+                    batch1_done.set()
+                else:
+                    await asyncio.sleep(0)
+                return SimpleNamespace(
+                    data=[
+                        SimpleNamespace(index=idx, embedding=[float(text[1:]), float(idx)])
+                        for idx, text in enumerate(batch)
+                    ]
+                )
+            finally:
+                in_flight -= 1
+
+        monkeypatch.setattr(provider._embed_client.embeddings, "create", _fake_create)
+
+        vectors = await provider.embed(["t0", "t1", "t2", "t3", "t4"], purpose="document")
+
+        assert max_in_flight == 2
+        assert vectors == [
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (2.0, 0.0),
+            (3.0, 1.0),
+            (4.0, 0.0),
+        ]
+
+    async def test_concurrent_embed_propagates_provider_error_directly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = OpenAIModelProvider(
+            api_key="sk-test",
+            base_url="https://api.example.com/v1",
+            llm_model="gpt-4o-mini",
+            embedding_model="text-embedding-3-small",
+            dimensions=2,
+            embed_batch_size=1,
+            embed_concurrency=3,
+            embed_max_retries=0,
+        )
+        req = httpx.Request("POST", "https://api.example.com/v1/embeddings")
+        resp_400 = httpx.Response(400, request=req)
+
+        async def _fake_create(**kwargs: Any) -> Any:
+            batch: list[str] = kwargs["input"]
+            if batch[0] == "bad":
+                raise APIStatusError("bad request", response=cast(Any, resp_400), body=None)
+            await asyncio.sleep(0)
+            return SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[1.0, 2.0])])
+
+        monkeypatch.setattr(provider._embed_client.embeddings, "create", _fake_create)
+
+        with pytest.raises(ProviderError) as exc_info:
+            await provider.embed(["ok1", "bad", "ok2"], purpose="document")
+
+        assert exc_info.value.kind == ProviderErrorKind.CLIENT_REJECTED
+        assert exc_info.value.retryable is False

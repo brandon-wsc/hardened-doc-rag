@@ -1521,6 +1521,13 @@ def _format_ingest_progress(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _IndexedPageWrite:
+    page: CleanedPage
+    chunks: tuple[VerifiedChunk, ...]
+    vectors: tuple[Sequence[float], ...]
+
+
 class Corpus:
     """Single owner of doc_staging, document_chunks, ingestion invariants, and hybrid retrieval."""
 
@@ -1537,6 +1544,7 @@ class Corpus:
         visual_describer: PageVisualDescriber | None = None,
         vlm_concurrency: int = 3,
         reranker: ChunkReranker | None = None,
+        persist_batch_pages: int = 32,
     ) -> None:
         if provider.dimensions != VECTOR_DIMENSIONS:
             raise ValueError(
@@ -1567,6 +1575,7 @@ class Corpus:
             self._visual_describer = visual_describer
         self._vlm_concurrency = max(1, vlm_concurrency)
         self._reranker = reranker
+        self._persist_batch_pages = max(1, persist_batch_pages)
         self._dedup_by_domain: dict[DomainId, _DomainDedupIndex] = {}
 
     @property
@@ -1781,31 +1790,16 @@ class Corpus:
         parser_counts = dict(Counter(p.parser_used for p in raw_pages))
         progress.parser_breakdown = parser_counts
 
-        pending_pages: list[tuple[CleanedPage, list[VerifiedChunk]]] = []
-        exact_seen, doc_exact_seen, domain_lsh = await self._get_dedup_state(source.domain)
+        quarantined_pages, pending_pages = await self._partition_document_pages(
+            source,
+            raw_pages,
+            file_sha=file_sha,
+            terminal_pages=terminal_pages,
+        )
 
-        for raw in raw_pages:
-            if raw.page_number in terminal_pages:
-                continue
-            outcome = inspect_page(
-                raw,
-                source=source,
-                file_sha256=file_sha,
-                profile=self._profile,
-                exact_seen=exact_seen,
-                lsh_index=domain_lsh,
-            )
-            if isinstance(outcome, QuarantinedPage):
-                await self._persist_quarantine(outcome)
-                progress.quarantine_counts[outcome.reason] += 1
-                continue
-
-            chunks = self._chunk_page(outcome)
-            if not chunks:
-                continue
-            if self._profile.enable_dedup:
-                doc_exact_seen.add(outcome.content_sha256)
-            pending_pages.append((outcome, chunks))
+        if quarantined_pages:
+            await self._persist_quarantines(quarantined_pages)
+            progress.quarantine_counts.update(q_page.reason for q_page in quarantined_pages)
 
         if pending_pages:
             await self._embed_and_persist_pages(pending_pages, progress=progress)
@@ -1821,6 +1815,42 @@ class Corpus:
             parser_breakdown=parser_counts,
         )
 
+    async def _partition_document_pages(
+        self,
+        source: PdfSource,
+        raw_pages: Sequence[ExtractedRawPage],
+        *,
+        file_sha: Sha256Hex,
+        terminal_pages: set[int],
+    ) -> tuple[list[QuarantinedPage], list[tuple[CleanedPage, list[VerifiedChunk]]]]:
+        quarantined_pages: list[QuarantinedPage] = []
+        pending_pages: list[tuple[CleanedPage, list[VerifiedChunk]]] = []
+        exact_seen, doc_exact_seen, domain_lsh = await self._get_dedup_state(source.domain)
+
+        for raw in raw_pages:
+            if raw.page_number in terminal_pages:
+                continue
+            outcome = inspect_page(
+                raw,
+                source=source,
+                file_sha256=file_sha,
+                profile=self._profile,
+                exact_seen=exact_seen,
+                lsh_index=domain_lsh,
+            )
+            if isinstance(outcome, QuarantinedPage):
+                quarantined_pages.append(outcome)
+                continue
+
+            chunks = self._chunk_page(outcome)
+            if not chunks:
+                continue
+            if self._profile.enable_dedup:
+                doc_exact_seen.add(outcome.content_sha256)
+            pending_pages.append((outcome, chunks))
+
+        return quarantined_pages, pending_pages
+
     async def _embed_and_persist_pages(
         self,
         pending_pages: Sequence[tuple[CleanedPage, list[VerifiedChunk]]],
@@ -1829,17 +1859,26 @@ class Corpus:
     ) -> None:
         all_texts = [c.content for _, page_chunks in pending_pages for c in page_chunks]
         all_vectors = await self._provider.embed(all_texts, purpose="document")
+        writes: list[_IndexedPageWrite] = []
         offset = 0
         for outcome, page_chunks in pending_pages:
             next_offset = offset + len(page_chunks)
-            page_vectors = all_vectors[offset:next_offset]
-            offset = next_offset
-            persisted_staging_id = await self._persist_indexed_page(
-                outcome, page_chunks, page_vectors
+            writes.append(
+                _IndexedPageWrite(
+                    page=outcome,
+                    chunks=tuple(page_chunks),
+                    vectors=tuple(all_vectors[offset:next_offset]),
+                )
             )
-            progress.indexed_pages += 1
-            progress.chunks_written += len(page_chunks)
-            self._register_dedup(outcome, persisted_staging_id)
+            offset = next_offset
+
+        for start in range(0, len(writes), self._persist_batch_pages):
+            batch = writes[start : start + self._persist_batch_pages]
+            persisted_ids = await self._persist_indexed_batch(batch)
+            progress.indexed_pages += len(batch)
+            progress.chunks_written += sum(len(item.chunks) for item in batch)
+            for item, persisted_id in zip(batch, persisted_ids, strict=True):
+                self._register_dedup(item.page, persisted_id)
 
     async def _enrich_image_pages(
         self,
@@ -1928,7 +1967,7 @@ class Corpus:
             reason=QuarantineReason.UNPARSEABLE_CONTAINER,
             detail=f"PDF container parse failed: {exc}",
         )
-        await self._persist_quarantine(q_page)
+        await self._persist_quarantines([q_page])
         return DocumentIngestStatus(
             doc_id=source.doc_id,
             file_sha256=file_sha,
@@ -1979,9 +2018,25 @@ class Corpus:
         if dedup_index is not None:
             dedup_index.evict_document(source.doc_id)
 
-    async def _persist_quarantine(self, page: QuarantinedPage) -> None:
+    async def _persist_quarantines(self, pages: Sequence[QuarantinedPage]) -> None:
+        if not pages:
+            return
+        params_seq = [
+            (
+                page.staging_id,
+                str(page.doc_id),
+                page.page_number,
+                str(page.domain),
+                self._profile.name.value,
+                str(page.file_sha256),
+                str(page.content_sha256),
+                page.reason.value,
+                page.detail,
+            )
+            for page in pages
+        ]
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
+            await cur.executemany(
                 """
                 INSERT INTO doc_staging (
                     staging_id, doc_id, page_number, domain, profile,
@@ -1999,28 +2054,37 @@ class Corpus:
                     minhash_signature = NULL,
                     updated_at = now()
                 """,
-                (
-                    page.staging_id,
-                    str(page.doc_id),
-                    page.page_number,
-                    str(page.domain),
-                    self._profile.name.value,
-                    str(page.file_sha256),
-                    str(page.content_sha256),
-                    page.reason.value,
-                    page.detail,
-                ),
+                params_seq,
             )
             await conn.commit()
 
-    async def _persist_indexed_page(
+    async def _persist_indexed_batch(
         self,
-        page: CleanedPage,
-        chunks: Sequence[VerifiedChunk],
-        vectors: Sequence[Sequence[float]],
-    ) -> StagingId:
+        batch: Sequence[_IndexedPageWrite],
+    ) -> list[StagingId]:
+        if not batch:
+            return []
+        domain = batch[0].page.domain
+        if any(item.page.domain != domain for item in batch):
+            raise ValueError("All pages in an indexed persistence batch must share one domain")
+
+        staging_params = [
+            (
+                item.page.staging_id,
+                str(item.page.doc_id),
+                item.page.page_number,
+                str(item.page.domain),
+                self._profile.name.value,
+                str(item.page.file_sha256),
+                str(item.page.content_sha256),
+                item.page.markdown,
+                item.page.minhash_signature,
+            )
+            for item in batch
+        ]
+
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
+            await cur.executemany(
                 """
                 INSERT INTO doc_staging (
                     staging_id, doc_id, page_number, domain, profile,
@@ -2039,27 +2103,48 @@ class Corpus:
                     updated_at = now()
                 RETURNING staging_id
                 """,
-                (
-                    page.staging_id,
-                    str(page.doc_id),
-                    page.page_number,
-                    str(page.domain),
-                    self._profile.name.value,
-                    str(page.file_sha256),
-                    str(page.content_sha256),
-                    page.markdown,
-                    page.minhash_signature,
-                ),
+                staging_params,
+                returning=True,
             )
-            row = await cur.fetchone()
-            persisted_staging_id = StagingId(row[0])
+            persisted_ids: list[StagingId] = []
+            while True:
+                row = await cur.fetchone()
+                if row is not None:
+                    persisted_ids.append(StagingId(row[0]))
+                if not cur.nextset():
+                    break
+            if len(persisted_ids) != len(batch):
+                raise RuntimeError(
+                    f"Expected {len(batch)} staging_id rows from batch upsert, "
+                    f"got {len(persisted_ids)}"
+                )
 
             await cur.execute(
-                "DELETE FROM document_chunks WHERE staging_id = %s",
-                (persisted_staging_id,),
+                """
+                DELETE FROM document_chunks
+                WHERE profile = %s AND domain = %s AND staging_id = ANY(%s)
+                """,
+                (self._profile.name.value, str(domain), persisted_ids),
             )
-            for chunk, vec in zip(chunks, vectors, strict=True):
-                await cur.execute(
+
+            chunk_params = [
+                (
+                    chunk.chunk_id,
+                    persisted_id,
+                    str(chunk.doc_id),
+                    chunk.page_number,
+                    chunk.chunk_index,
+                    str(chunk.domain),
+                    self._profile.name.value,
+                    chunk.has_table,
+                    chunk.content,
+                    _format_vector_literal(vec),
+                )
+                for item, persisted_id in zip(batch, persisted_ids, strict=True)
+                for chunk, vec in zip(item.chunks, item.vectors, strict=True)
+            ]
+            if chunk_params:
+                await cur.executemany(
                     """
                     INSERT INTO document_chunks (
                         chunk_id, staging_id, doc_id, page_number, chunk_index,
@@ -2067,21 +2152,10 @@ class Corpus:
                     )
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
                     """,
-                    (
-                        chunk.chunk_id,
-                        persisted_staging_id,
-                        str(chunk.doc_id),
-                        chunk.page_number,
-                        chunk.chunk_index,
-                        str(chunk.domain),
-                        self._profile.name.value,
-                        chunk.has_table,
-                        chunk.content,
-                        _format_vector_literal(vec),
-                    ),
+                    chunk_params,
                 )
             await conn.commit()
-            return persisted_staging_id
+            return persisted_ids
 
     async def retrieve(
         self,
