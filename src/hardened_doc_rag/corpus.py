@@ -197,6 +197,15 @@ class PreparseDocumentResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _PreparsePassConfig:
+    cache_dir_str: str
+    force: bool
+    do_ocr: bool
+    batch_size: int
+    defer_sparse_to_ocr: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _PreparsePassOutcome:
     result: PreparseDocumentResult
     needs_ocr: bool = False
@@ -1506,7 +1515,9 @@ def _is_sparse_document(pages: Sequence[ExtractedRawPage]) -> bool:
     """Return True when >50% of extracted pages look scanned (<50 non-whitespace chars)."""
     if not pages:
         return False
-    sparse = sum(1 for p in pages if len(p.markdown.strip()) < _SPARSE_PAGE_CHAR_THRESHOLD)
+    sparse = sum(
+        1 for p in pages if len("".join(p.markdown.split())) < _SPARSE_PAGE_CHAR_THRESHOLD
+    )
     return (sparse / len(pages)) > _SPARSE_DOCUMENT_RATIO_THRESHOLD
 
 
@@ -1529,15 +1540,11 @@ def _get_worker_docling_extractor(
 
 def _preparse_single_pdf_pass_worker(
     pdf_path_str: str,
-    cache_dir_str: str,
-    force: bool,
-    do_ocr: bool,
-    batch_size: int,
-    defer_sparse_to_ocr: bool,
+    config: _PreparsePassConfig,
 ) -> _PreparsePassOutcome:
     """Process-pool worker for one pass of Docling pre-parse (digital fast pass or OCR pass)."""
     pdf_path = Path(pdf_path_str)
-    cache_dir = Path(cache_dir_str)
+    cache_dir = Path(config.cache_dir_str)
     doc_id = DocId(pdf_path.stem)
 
     try:
@@ -1553,11 +1560,14 @@ def _preparse_single_pdf_pass_worker(
         )
 
     file_sha = compute_sha256(raw_bytes)
-    extractor = _get_worker_docling_extractor(do_ocr=do_ocr, batch_size=batch_size)
+    extractor = _get_worker_docling_extractor(
+        do_ocr=config.do_ocr,
+        batch_size=config.batch_size,
+    )
     cache = DiskCachedPdfExtractor(cache_dir, inner=extractor, allow_fallback=False)
     cache_path = cache._cache_path(file_sha)
 
-    if not force:
+    if not config.force:
         cached = cache._load_cached(cache_path)
         if cached is not None:
             return _PreparsePassOutcome(
@@ -1580,7 +1590,7 @@ def _preparse_single_pdf_pass_worker(
         pages = extractor._extract_with_docling(source)
         if not _is_canonical_docling_pages(pages):
             raise ValueError("Extractor returned non-canonical Docling pages")
-        if defer_sparse_to_ocr and not do_ocr and _is_sparse_document(pages):
+        if config.defer_sparse_to_ocr and not config.do_ocr and _is_sparse_document(pages):
             return _PreparsePassOutcome(
                 result=PreparseDocumentResult(
                     doc_id=doc_id,
@@ -1612,25 +1622,9 @@ def _preparse_single_pdf_pass_worker(
             status="parsed",
             file_sha256=file_sha,
             page_count=len(pages),
-            ocr_used=do_ocr,
+            ocr_used=config.do_ocr,
         )
     )
-
-
-def _preparse_single_pdf_worker(
-    pdf_path_str: str,
-    cache_dir_str: str,
-    force: bool,
-) -> PreparseDocumentResult:
-    """Process-pool worker that runs Docling synchronously and writes canonical cache JSON."""
-    return _preparse_single_pdf_pass_worker(
-        pdf_path_str,
-        cache_dir_str,
-        force,
-        True,
-        DEFAULT_PREPARSE_BATCH_SIZE,
-        False,
-    ).result
 
 
 def _format_preparse_progress(
@@ -1689,76 +1683,21 @@ def _precheck_cached_pdf(
     )
 
 
-def _execute_preparse_pending(
+def _run_preparse_pool[T](
     pending: Sequence[tuple[int, Path]],
     *,
-    cache_dir: Path,
     workers: int,
-    force: bool,
-    worker_fn: Callable[[str, str, bool], PreparseDocumentResult],
-    record_result: Callable[[int, PreparseDocumentResult], None],
+    run_local: Callable[[Path], T],
+    submit: Callable[[concurrent.futures.ProcessPoolExecutor, Path], concurrent.futures.Future[T]],
+    on_result: Callable[[int, Path, T], None],
 ) -> None:
+    """Execute pending PDF tasks sequentially or across a spawn ProcessPoolExecutor."""
     if not pending:
         return
     if workers <= 1 or len(pending) == 1:
         for idx, pdf_path in pending:
-            record_result(idx, worker_fn(str(pdf_path), str(cache_dir), force))
+            on_result(idx, pdf_path, run_local(pdf_path))
         return
-
-    pool_workers = min(workers, len(pending))
-    mp_ctx = multiprocessing.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=pool_workers,
-        mp_context=mp_ctx,
-    ) as executor:
-        future_to_idx = {
-            executor.submit(worker_fn, str(pdf_path), str(cache_dir), force): idx
-            for idx, pdf_path in pending
-        }
-        try:
-            for future in concurrent.futures.as_completed(future_to_idx):
-                record_result(future_to_idx[future], future.result())
-        except BaseException:
-            for fut in future_to_idx:
-                fut.cancel()
-            raise
-
-
-def _execute_preparse_pass(
-    pending: Sequence[tuple[int, Path]],
-    *,
-    cache_dir: Path,
-    workers: int,
-    force: bool,
-    do_ocr: bool,
-    batch_size: int,
-    defer_sparse_to_ocr: bool,
-    pass_worker_fn: Callable[[str, str, bool, bool, int, bool], _PreparsePassOutcome],
-    record_result: Callable[[int, PreparseDocumentResult], None],
-) -> list[tuple[int, Path]]:
-    """Run one preparse pass and return `(idx, pdf_path)` pairs deferred to the Pass 2 OCR pool."""
-    if not pending:
-        return []
-    deferred: list[tuple[int, Path]] = []
-
-    def _handle(idx: int, pdf_path: Path, outcome: _PreparsePassOutcome) -> None:
-        if outcome.needs_ocr:
-            deferred.append((idx, pdf_path))
-        else:
-            record_result(idx, outcome.result)
-
-    if workers <= 1 or len(pending) == 1:
-        for idx, pdf_path in pending:
-            outcome = pass_worker_fn(
-                str(pdf_path),
-                str(cache_dir),
-                force,
-                do_ocr,
-                batch_size,
-                defer_sparse_to_ocr,
-            )
-            _handle(idx, pdf_path, outcome)
-        return deferred
 
     pool_workers = min(workers, len(pending))
     mp_ctx = multiprocessing.get_context("spawn")
@@ -1767,25 +1706,42 @@ def _execute_preparse_pass(
         mp_context=mp_ctx,
     ) as executor:
         future_to_item = {
-            executor.submit(
-                pass_worker_fn,
-                str(pdf_path),
-                str(cache_dir),
-                force,
-                do_ocr,
-                batch_size,
-                defer_sparse_to_ocr,
-            ): (idx, pdf_path)
-            for idx, pdf_path in pending
+            submit(executor, pdf_path): (idx, pdf_path) for idx, pdf_path in pending
         }
         try:
             for future in concurrent.futures.as_completed(future_to_item):
                 idx, pdf_path = future_to_item[future]
-                _handle(idx, pdf_path, future.result())
+                on_result(idx, pdf_path, future.result())
         except BaseException:
             for fut in future_to_item:
                 fut.cancel()
             raise
+
+
+def _execute_preparse_pass(
+    pending: Sequence[tuple[int, Path]],
+    *,
+    workers: int,
+    config: _PreparsePassConfig,
+    pass_worker_fn: Callable[[str, _PreparsePassConfig], _PreparsePassOutcome],
+    record_result: Callable[[int, PreparseDocumentResult], None],
+) -> list[tuple[int, Path]]:
+    """Run one preparse pass and return `(idx, pdf_path)` pairs deferred to the Pass 2 OCR pool."""
+    deferred: list[tuple[int, Path]] = []
+
+    def _handle(idx: int, pdf_path: Path, outcome: _PreparsePassOutcome) -> None:
+        if outcome.needs_ocr:
+            deferred.append((idx, pdf_path))
+        else:
+            record_result(idx, outcome.result)
+
+    _run_preparse_pool(
+        pending,
+        workers=workers,
+        run_local=lambda pdf_path: pass_worker_fn(str(pdf_path), config),
+        submit=lambda executor, pdf_path: executor.submit(pass_worker_fn, str(pdf_path), config),
+        on_result=_handle,
+    )
     return deferred
 
 
@@ -1800,8 +1756,7 @@ def preparse_pdfs(
     batch_size: int = DEFAULT_PREPARSE_BATCH_SIZE,
     on_progress: Callable[[str], None] | None = None,
     worker_fn: Callable[[str, str, bool], PreparseDocumentResult] | None = None,
-    pass_worker_fn: Callable[[str, str, bool, bool, int, bool], _PreparsePassOutcome]
-    | None = None,
+    pass_worker_fn: Callable[[str, _PreparsePassConfig], _PreparsePassOutcome] | None = None,
 ) -> PreparseReport:
     """Populate the content-addressed Docling parse cache across parallel workers."""
     resolved_workers = max(1, workers)
@@ -1844,26 +1799,29 @@ def preparse_pdfs(
             pending.append((idx, pdf_path))
 
     if worker_fn is not None:
-        _execute_preparse_pending(
+        cache_dir_str = str(cache_dir)
+        _run_preparse_pool(
             pending,
-            cache_dir=cache_dir,
             workers=resolved_workers,
-            force=force,
-            worker_fn=worker_fn,
-            record_result=_record_result,
+            run_local=lambda pdf_path: worker_fn(str(pdf_path), cache_dir_str, force),
+            submit=lambda executor, pdf_path: executor.submit(
+                worker_fn, str(pdf_path), cache_dir_str, force
+            ),
+            on_result=lambda idx, _pdf_path, res: _record_result(idx, res),
         )
     else:
         resolved_pass_worker = pass_worker_fn or _preparse_single_pdf_pass_worker
-        pass1_do_ocr = ocr_mode == DoclingOcrMode.ON
-        defer_sparse = ocr_mode == DoclingOcrMode.AUTO
+        pass1_config = _PreparsePassConfig(
+            cache_dir_str=str(cache_dir),
+            force=force,
+            do_ocr=ocr_mode == DoclingOcrMode.ON,
+            batch_size=resolved_batch_size,
+            defer_sparse_to_ocr=ocr_mode == DoclingOcrMode.AUTO,
+        )
         deferred_ocr = _execute_preparse_pass(
             pending,
-            cache_dir=cache_dir,
             workers=resolved_workers,
-            force=force,
-            do_ocr=pass1_do_ocr,
-            batch_size=resolved_batch_size,
-            defer_sparse_to_ocr=defer_sparse,
+            config=pass1_config,
             pass_worker_fn=resolved_pass_worker,
             record_result=_record_result,
         )
@@ -1872,14 +1830,11 @@ def preparse_pdfs(
                 on_progress(
                     f"Pass 2 OCR: re-parsing {len(deferred_ocr)} scanned document(s) with OCR enabled..."
                 )
+            pass2_config = replace(pass1_config, do_ocr=True, defer_sparse_to_ocr=False)
             _execute_preparse_pass(
                 deferred_ocr,
-                cache_dir=cache_dir,
                 workers=min(resolved_workers, 2),
-                force=force,
-                do_ocr=True,
-                batch_size=resolved_batch_size,
-                defer_sparse_to_ocr=False,
+                config=pass2_config,
                 pass_worker_fn=resolved_pass_worker,
                 record_result=_record_result,
             )

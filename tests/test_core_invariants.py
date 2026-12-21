@@ -30,6 +30,7 @@ from hardened_doc_rag.corpus import (
     _DoclingWithFallbackExtractor,
     _IndexedPageWrite,
     _is_sparse_document,
+    _PreparsePassConfig,
     _PreparsePassOutcome,
     _strip_hnsw_index_ddl,
     build_dense_retrieval_sql,
@@ -1747,25 +1748,20 @@ def _picklable_preparse_stub(
 
 def _picklable_two_pass_stub(
     pdf_path_str: str,
-    cache_dir_str: str,
-    force: bool,
-    do_ocr: bool,
-    batch_size: int,
-    defer_sparse_to_ocr: bool,
+    config: _PreparsePassConfig,
 ) -> _PreparsePassOutcome:
-    del force
     pdf_path = Path(pdf_path_str)
-    cache_dir = Path(cache_dir_str)
+    cache_dir = Path(config.cache_dir_str)
     doc_id = DocId(pdf_path.stem)
     raw = pdf_path.read_bytes()
     file_sha = compute_sha256(raw)
 
-    if pdf_path.stem.startswith("scanned_") and not do_ocr:
+    if pdf_path.stem.startswith("scanned_") and not config.do_ocr:
         pages = [
             ExtractedRawPage(page_number=1, markdown="<!-- image -->", parser_used="docling"),
             ExtractedRawPage(page_number=2, markdown="", parser_used="docling"),
         ]
-        if defer_sparse_to_ocr and _is_sparse_document(pages):
+        if config.defer_sparse_to_ocr and _is_sparse_document(pages):
             return _PreparsePassOutcome(
                 result=PreparseDocumentResult(
                     doc_id=doc_id,
@@ -1777,7 +1773,7 @@ def _picklable_two_pass_stub(
                 needs_ocr=True,
             )
     else:
-        tag = f"ocr(b={batch_size})" if do_ocr else f"digital(b={batch_size})"
+        tag = f"ocr(b={config.batch_size})" if config.do_ocr else f"digital(b={config.batch_size})"
         pages = [
             ExtractedRawPage(
                 page_number=1,
@@ -1800,7 +1796,7 @@ def _picklable_two_pass_stub(
             status="parsed",
             file_sha256=file_sha,
             page_count=len(pages),
-            ocr_used=do_ocr,
+            ocr_used=config.do_ocr,
         )
     )
 
@@ -2005,9 +2001,15 @@ class TestParallelPreparseAndHnswHelpers:
     def test_is_sparse_document_threshold(self) -> None:
         dense = ExtractedRawPage(page_number=1, markdown="x" * 80, parser_used="docling")
         sparse = ExtractedRawPage(page_number=2, markdown="<!-- image -->", parser_used="docling")
+        whitespace_padded = ExtractedRawPage(
+            page_number=3,
+            markdown="a" + ("   \n\t  " * 30) + "b",
+            parser_used="docling",
+        )
         assert _is_sparse_document([]) is False
         assert _is_sparse_document([dense, sparse]) is False  # exactly 50% -> not > 50%
         assert _is_sparse_document([sparse, sparse, dense]) is True  # 66.7% > 50%
+        assert _is_sparse_document([whitespace_padded]) is True  # internal whitespace excluded
 
     def test_strip_hnsw_index_ddl_removes_only_hnsw_creation(self) -> None:
         schema_path = Path(__file__).resolve().parents[1] / "sql" / "schema.sql"
