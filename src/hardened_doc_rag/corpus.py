@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeVar
 from uuid import uuid4
 
 from datasketch import MinHash, MinHashLSH
@@ -1683,13 +1683,16 @@ def _precheck_cached_pdf(
     )
 
 
-def _run_preparse_pool[T](
+_T = TypeVar("_T")
+
+
+def _run_preparse_pool(  # noqa: UP047  # Keep Python 3.11 syntax compatibility
     pending: Sequence[tuple[int, Path]],
     *,
     workers: int,
-    run_local: Callable[[Path], T],
-    submit: Callable[[concurrent.futures.ProcessPoolExecutor, Path], concurrent.futures.Future[T]],
-    on_result: Callable[[int, Path, T], None],
+    run_local: Callable[[Path], _T],
+    submit: Callable[[concurrent.futures.ProcessPoolExecutor, Path], concurrent.futures.Future[_T]],
+    on_result: Callable[[int, Path, _T], None],
 ) -> None:
     """Execute pending PDF tasks sequentially or across a spawn ProcessPoolExecutor."""
     if not pending:
