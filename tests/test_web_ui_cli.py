@@ -1224,6 +1224,8 @@ class TestCliHelpers:
             workers: int = 1,
             force: bool = False,
             continue_on_error: bool = True,
+            ocr_mode: Any = None,
+            batch_size: int = 16,
             on_progress: Any = None,
         ) -> PreparseReport:
             captured["doc_ids"] = [p.stem for p in pdf_paths]
@@ -1231,12 +1233,16 @@ class TestCliHelpers:
             captured["workers"] = workers
             captured["force"] = force
             captured["continue_on_error"] = continue_on_error
+            captured["ocr_mode"] = ocr_mode
+            captured["batch_size"] = batch_size
             if on_progress is not None:
                 on_progress("[1/2] bad failed (ValueError: bad pdf)")
-                on_progress("[2/2] ok parsed pages=3")
+                on_progress("[2/2] ok parsed pages=3 (OCR)")
             return PreparseReport(
                 cache_dir=str(cache_dir),
                 workers=workers,
+                ocr_mode=ocr_mode,
+                batch_size=batch_size,
                 documents=(
                     PreparseDocumentResult(
                         doc_id=DocId("bad"),
@@ -1249,6 +1255,7 @@ class TestCliHelpers:
                         source_path=str(pdf_ok),
                         status="parsed",
                         page_count=3,
+                        ocr_used=True,
                     ),
                 ),
             )
@@ -1263,6 +1270,10 @@ class TestCliHelpers:
                 str(cache_dir),
                 "--workers",
                 "3",
+                "--ocr",
+                "auto",
+                "--batch-size",
+                "16",
                 "--failures-output",
                 str(failures_file),
             ],
@@ -1272,10 +1283,16 @@ class TestCliHelpers:
         assert captured["doc_ids"] == ["bad", "ok"]
         assert captured["cache_dir"] == cache_dir
         assert captured["workers"] == 3
+        assert str(captured["ocr_mode"]) == "auto"
+        assert captured["batch_size"] == 16
         payload = json.loads(result.stdout)
+        assert payload["ocr_mode"] == "auto"
+        assert payload["batch_size"] == 16
         assert payload["parsed_documents"] == 1
+        assert payload["ocr_documents"] == 1
         assert payload["failed_documents"] == 1
         assert payload["total_pages"] == 3
+        assert payload["documents"][1]["ocr_used"] is True
 
         lines = failures_file.read_text(encoding="utf-8").strip().splitlines()
         assert len(lines) == 1

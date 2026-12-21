@@ -64,6 +64,7 @@ __all__ = [
     "CorpusStatusSummary",
     "DiskCachedPdfExtractor",
     "DiskCachedVisualDescriber",
+    "DoclingOcrMode",
     "DocumentIngestStatus",
     "ExtractedRawPage",
     "HeadingBlock",
@@ -159,6 +160,19 @@ class HnswIndexMode(StrEnum):
     SKIP = "skip"
 
 
+class DoclingOcrMode(StrEnum):
+    """OCR strategy for `preparse_pdfs` (two-pass smart OCR vs always on/off)."""
+
+    AUTO = "auto"
+    ON = "on"
+    OFF = "off"
+
+
+_SPARSE_PAGE_CHAR_THRESHOLD = 50
+_SPARSE_DOCUMENT_RATIO_THRESHOLD = 0.5
+DEFAULT_PREPARSE_BATCH_SIZE = 16
+
+
 @dataclass(frozen=True, slots=True)
 class VectorIndexRebuildResult:
     index_name: str
@@ -179,6 +193,13 @@ class PreparseDocumentResult:
     file_sha256: Sha256Hex | None = None
     page_count: int = 0
     error: str | None = None
+    ocr_used: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparsePassOutcome:
+    result: PreparseDocumentResult
+    needs_ocr: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +207,8 @@ class PreparseReport:
     cache_dir: str
     workers: int
     documents: tuple[PreparseDocumentResult, ...]
+    ocr_mode: DoclingOcrMode = DoclingOcrMode.AUTO
+    batch_size: int = DEFAULT_PREPARSE_BATCH_SIZE
 
     @property
     def total_documents(self) -> int:
@@ -194,6 +217,10 @@ class PreparseReport:
     @property
     def parsed_documents(self) -> int:
         return sum(1 for d in self.documents if d.status == "parsed")
+
+    @property
+    def ocr_documents(self) -> int:
+        return sum(1 for d in self.documents if d.status == "parsed" and d.ocr_used)
 
     @property
     def cached_documents(self) -> int:
@@ -1257,9 +1284,13 @@ class _DoclingWithFallbackExtractor:
         *,
         allow_fallback: bool = False,
         converter_factory: Callable[[], Any] | None = None,
+        do_ocr: bool = True,
+        batch_size: int | None = None,
     ) -> None:
         self._allow_fallback = allow_fallback
         self._converter_factory = converter_factory
+        self._do_ocr = do_ocr
+        self._batch_size = batch_size
         self._converter: Any | None = None
 
     def _get_docling_converter(self) -> Any:
@@ -1267,12 +1298,39 @@ class _DoclingWithFallbackExtractor:
             try:
                 if self._converter_factory is not None:
                     self._converter = self._converter_factory()
-                else:
+                elif self._do_ocr and self._batch_size is None:
                     from docling.document_converter import (  # type: ignore[import-not-found]
                         DocumentConverter,
                     )
 
                     self._converter = DocumentConverter()
+                else:
+                    from docling.datamodel.base_models import (  # type: ignore[import-not-found]
+                        InputFormat,
+                    )
+                    from docling.datamodel.pipeline_options import (  # type: ignore[import-not-found]
+                        TableFormerMode,
+                        ThreadedPdfPipelineOptions,
+                    )
+                    from docling.document_converter import (  # type: ignore[import-not-found]
+                        DocumentConverter,
+                        PdfFormatOption,
+                    )
+
+                    resolved_batch = max(1, self._batch_size or DEFAULT_PREPARSE_BATCH_SIZE)
+                    opts = ThreadedPdfPipelineOptions(
+                        do_ocr=self._do_ocr,
+                        do_table_structure=True,
+                        layout_batch_size=resolved_batch,
+                        table_batch_size=resolved_batch,
+                        ocr_batch_size=resolved_batch,
+                    )
+                    opts.table_structure_options.mode = TableFormerMode.ACCURATE
+                    self._converter = DocumentConverter(
+                        format_options={
+                            InputFormat.PDF: PdfFormatOption(pipeline_options=opts)
+                        }
+                    )
             except ImportError as exc:
                 raise ParserUnavailableError(
                     "Docling is not installed. Install it via `uv sync --frozen --extra docling` "
@@ -1441,15 +1499,43 @@ class DiskCachedPdfExtractor:
 
 
 _WORKER_DOCLING_EXTRACTOR: _DoclingWithFallbackExtractor | None = None
+_WORKER_DOCLING_KEY: tuple[bool, int] | None = None
 
 
-def _preparse_single_pdf_worker(
+def _is_sparse_document(pages: Sequence[ExtractedRawPage]) -> bool:
+    """Return True when >50% of extracted pages look scanned (<50 non-whitespace chars)."""
+    if not pages:
+        return False
+    sparse = sum(1 for p in pages if len(p.markdown.strip()) < _SPARSE_PAGE_CHAR_THRESHOLD)
+    return (sparse / len(pages)) > _SPARSE_DOCUMENT_RATIO_THRESHOLD
+
+
+def _get_worker_docling_extractor(
+    *, do_ocr: bool, batch_size: int
+) -> _DoclingWithFallbackExtractor:
+    """Reuse one Docling converter per worker; drop the previous mode first to avoid VRAM doubling."""
+    global _WORKER_DOCLING_EXTRACTOR, _WORKER_DOCLING_KEY
+    key = (do_ocr, batch_size)
+    if _WORKER_DOCLING_EXTRACTOR is None or key != _WORKER_DOCLING_KEY:
+        _WORKER_DOCLING_EXTRACTOR = None
+        _WORKER_DOCLING_EXTRACTOR = _DoclingWithFallbackExtractor(
+            allow_fallback=False,
+            do_ocr=do_ocr,
+            batch_size=batch_size,
+        )
+        _WORKER_DOCLING_KEY = key
+    return _WORKER_DOCLING_EXTRACTOR
+
+
+def _preparse_single_pdf_pass_worker(
     pdf_path_str: str,
     cache_dir_str: str,
     force: bool,
-) -> PreparseDocumentResult:
-    """Process-pool worker that runs Docling synchronously and writes canonical cache JSON."""
-    global _WORKER_DOCLING_EXTRACTOR
+    do_ocr: bool,
+    batch_size: int,
+    defer_sparse_to_ocr: bool,
+) -> _PreparsePassOutcome:
+    """Process-pool worker for one pass of Docling pre-parse (digital fast pass or OCR pass)."""
     pdf_path = Path(pdf_path_str)
     cache_dir = Path(cache_dir_str)
     doc_id = DocId(pdf_path.stem)
@@ -1457,28 +1543,31 @@ def _preparse_single_pdf_worker(
     try:
         raw_bytes = pdf_path.read_bytes()
     except OSError as exc:
-        return PreparseDocumentResult(
-            doc_id=doc_id,
-            source_path=pdf_path_str,
-            status="failed",
-            error=_format_exception(exc),
+        return _PreparsePassOutcome(
+            result=PreparseDocumentResult(
+                doc_id=doc_id,
+                source_path=pdf_path_str,
+                status="failed",
+                error=_format_exception(exc),
+            )
         )
 
     file_sha = compute_sha256(raw_bytes)
-    if _WORKER_DOCLING_EXTRACTOR is None:
-        _WORKER_DOCLING_EXTRACTOR = _DoclingWithFallbackExtractor(allow_fallback=False)
-    cache = DiskCachedPdfExtractor(cache_dir, inner=_WORKER_DOCLING_EXTRACTOR, allow_fallback=False)
+    extractor = _get_worker_docling_extractor(do_ocr=do_ocr, batch_size=batch_size)
+    cache = DiskCachedPdfExtractor(cache_dir, inner=extractor, allow_fallback=False)
     cache_path = cache._cache_path(file_sha)
 
     if not force:
         cached = cache._load_cached(cache_path)
         if cached is not None:
-            return PreparseDocumentResult(
-                doc_id=doc_id,
-                source_path=pdf_path_str,
-                status="cached",
-                file_sha256=file_sha,
-                page_count=len(cached),
+            return _PreparsePassOutcome(
+                result=PreparseDocumentResult(
+                    doc_id=doc_id,
+                    source_path=pdf_path_str,
+                    status="cached",
+                    file_sha256=file_sha,
+                    page_count=len(cached),
+                )
             )
 
     source = PdfSource(
@@ -1488,28 +1577,60 @@ def _preparse_single_pdf_worker(
         source_name=pdf_path.name,
     )
     try:
-        pages = _WORKER_DOCLING_EXTRACTOR._extract_with_docling(source)
+        pages = extractor._extract_with_docling(source)
         if not _is_canonical_docling_pages(pages):
             raise ValueError("Extractor returned non-canonical Docling pages")
+        if defer_sparse_to_ocr and not do_ocr and _is_sparse_document(pages):
+            return _PreparsePassOutcome(
+                result=PreparseDocumentResult(
+                    doc_id=doc_id,
+                    source_path=pdf_path_str,
+                    status="parsed",
+                    file_sha256=file_sha,
+                    page_count=len(pages),
+                ),
+                needs_ocr=True,
+            )
         cache._write_cached(cache_path, doc_id=doc_id, file_sha256=file_sha, pages=pages)
     except ParserUnavailableError:
         raise
     except Exception as exc:
-        return PreparseDocumentResult(
-            doc_id=doc_id,
-            source_path=pdf_path_str,
-            status="failed",
-            file_sha256=file_sha,
-            error=_format_exception(exc),
+        return _PreparsePassOutcome(
+            result=PreparseDocumentResult(
+                doc_id=doc_id,
+                source_path=pdf_path_str,
+                status="failed",
+                file_sha256=file_sha,
+                error=_format_exception(exc),
+            )
         )
 
-    return PreparseDocumentResult(
-        doc_id=doc_id,
-        source_path=pdf_path_str,
-        status="parsed",
-        file_sha256=file_sha,
-        page_count=len(pages),
+    return _PreparsePassOutcome(
+        result=PreparseDocumentResult(
+            doc_id=doc_id,
+            source_path=pdf_path_str,
+            status="parsed",
+            file_sha256=file_sha,
+            page_count=len(pages),
+            ocr_used=do_ocr,
+        )
     )
+
+
+def _preparse_single_pdf_worker(
+    pdf_path_str: str,
+    cache_dir_str: str,
+    force: bool,
+) -> PreparseDocumentResult:
+    """Process-pool worker that runs Docling synchronously and writes canonical cache JSON."""
+    return _preparse_single_pdf_pass_worker(
+        pdf_path_str,
+        cache_dir_str,
+        force,
+        True,
+        DEFAULT_PREPARSE_BATCH_SIZE,
+        False,
+    ).result
 
 
 def _format_preparse_progress(
@@ -1526,7 +1647,8 @@ def _format_preparse_progress(
     if result.status == "failed":
         doc_state = f"failed ({result.error})"
     else:
-        doc_state = f"{result.status} pages={result.page_count}"
+        ocr_tag = " (OCR)" if result.ocr_used else ""
+        doc_state = f"{result.status} pages={result.page_count}{ocr_tag}"
     eta_part = ""
     if total > 0 and done > 0:
         eta_seconds = (elapsed_seconds / done) * max(0, total - done)
@@ -1602,6 +1724,71 @@ def _execute_preparse_pending(
             raise
 
 
+def _execute_preparse_pass(
+    pending: Sequence[tuple[int, Path]],
+    *,
+    cache_dir: Path,
+    workers: int,
+    force: bool,
+    do_ocr: bool,
+    batch_size: int,
+    defer_sparse_to_ocr: bool,
+    pass_worker_fn: Callable[[str, str, bool, bool, int, bool], _PreparsePassOutcome],
+    record_result: Callable[[int, PreparseDocumentResult], None],
+) -> list[tuple[int, Path]]:
+    """Run one preparse pass and return `(idx, pdf_path)` pairs deferred to the Pass 2 OCR pool."""
+    if not pending:
+        return []
+    deferred: list[tuple[int, Path]] = []
+
+    def _handle(idx: int, pdf_path: Path, outcome: _PreparsePassOutcome) -> None:
+        if outcome.needs_ocr:
+            deferred.append((idx, pdf_path))
+        else:
+            record_result(idx, outcome.result)
+
+    if workers <= 1 or len(pending) == 1:
+        for idx, pdf_path in pending:
+            outcome = pass_worker_fn(
+                str(pdf_path),
+                str(cache_dir),
+                force,
+                do_ocr,
+                batch_size,
+                defer_sparse_to_ocr,
+            )
+            _handle(idx, pdf_path, outcome)
+        return deferred
+
+    pool_workers = min(workers, len(pending))
+    mp_ctx = multiprocessing.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=pool_workers,
+        mp_context=mp_ctx,
+    ) as executor:
+        future_to_item = {
+            executor.submit(
+                pass_worker_fn,
+                str(pdf_path),
+                str(cache_dir),
+                force,
+                do_ocr,
+                batch_size,
+                defer_sparse_to_ocr,
+            ): (idx, pdf_path)
+            for idx, pdf_path in pending
+        }
+        try:
+            for future in concurrent.futures.as_completed(future_to_item):
+                idx, pdf_path = future_to_item[future]
+                _handle(idx, pdf_path, future.result())
+        except BaseException:
+            for fut in future_to_item:
+                fut.cancel()
+            raise
+    return deferred
+
+
 def preparse_pdfs(
     pdf_paths: Sequence[Path],
     cache_dir: Path,
@@ -1609,11 +1796,16 @@ def preparse_pdfs(
     workers: int = 1,
     force: bool = False,
     continue_on_error: bool = True,
+    ocr_mode: DoclingOcrMode = DoclingOcrMode.AUTO,
+    batch_size: int = DEFAULT_PREPARSE_BATCH_SIZE,
     on_progress: Callable[[str], None] | None = None,
-    worker_fn: Callable[[str, str, bool], PreparseDocumentResult] = _preparse_single_pdf_worker,
+    worker_fn: Callable[[str, str, bool], PreparseDocumentResult] | None = None,
+    pass_worker_fn: Callable[[str, str, bool, bool, int, bool], _PreparsePassOutcome]
+    | None = None,
 ) -> PreparseReport:
-    """Populate the content-addressed Docling parse cache across CPU workers."""
+    """Populate the content-addressed Docling parse cache across parallel workers."""
     resolved_workers = max(1, workers)
+    resolved_batch_size = max(1, batch_size)
     cache_dir.mkdir(parents=True, exist_ok=True)
     total = len(pdf_paths)
     results: list[PreparseDocumentResult | None] = [None] * total
@@ -1651,19 +1843,53 @@ def preparse_pdfs(
         else:
             pending.append((idx, pdf_path))
 
-    _execute_preparse_pending(
-        pending,
-        cache_dir=cache_dir,
-        workers=resolved_workers,
-        force=force,
-        worker_fn=worker_fn,
-        record_result=_record_result,
-    )
+    if worker_fn is not None:
+        _execute_preparse_pending(
+            pending,
+            cache_dir=cache_dir,
+            workers=resolved_workers,
+            force=force,
+            worker_fn=worker_fn,
+            record_result=_record_result,
+        )
+    else:
+        resolved_pass_worker = pass_worker_fn or _preparse_single_pdf_pass_worker
+        pass1_do_ocr = ocr_mode == DoclingOcrMode.ON
+        defer_sparse = ocr_mode == DoclingOcrMode.AUTO
+        deferred_ocr = _execute_preparse_pass(
+            pending,
+            cache_dir=cache_dir,
+            workers=resolved_workers,
+            force=force,
+            do_ocr=pass1_do_ocr,
+            batch_size=resolved_batch_size,
+            defer_sparse_to_ocr=defer_sparse,
+            pass_worker_fn=resolved_pass_worker,
+            record_result=_record_result,
+        )
+        if deferred_ocr:
+            if on_progress is not None:
+                on_progress(
+                    f"Pass 2 OCR: re-parsing {len(deferred_ocr)} scanned document(s) with OCR enabled..."
+                )
+            _execute_preparse_pass(
+                deferred_ocr,
+                cache_dir=cache_dir,
+                workers=min(resolved_workers, 2),
+                force=force,
+                do_ocr=True,
+                batch_size=resolved_batch_size,
+                defer_sparse_to_ocr=False,
+                pass_worker_fn=resolved_pass_worker,
+                record_result=_record_result,
+            )
 
     return PreparseReport(
         cache_dir=str(cache_dir),
         workers=resolved_workers,
         documents=tuple(r for r in results if r is not None),
+        ocr_mode=ocr_mode,
+        batch_size=resolved_batch_size,
     )
 
 

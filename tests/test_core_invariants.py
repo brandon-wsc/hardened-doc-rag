@@ -22,12 +22,15 @@ from hardened_doc_rag.corpus import (
     Corpus,
     DiskCachedPdfExtractor,
     DiskCachedVisualDescriber,
+    DoclingOcrMode,
     ExtractedRawPage,
     ParserUnavailableError,
     PdfReadFailure,
     PreparseDocumentResult,
     _DoclingWithFallbackExtractor,
     _IndexedPageWrite,
+    _is_sparse_document,
+    _PreparsePassOutcome,
     _strip_hnsw_index_ddl,
     build_dense_retrieval_sql,
     build_hybrid_retrieval_sql,
@@ -1742,6 +1745,66 @@ def _picklable_preparse_stub(
     )
 
 
+def _picklable_two_pass_stub(
+    pdf_path_str: str,
+    cache_dir_str: str,
+    force: bool,
+    do_ocr: bool,
+    batch_size: int,
+    defer_sparse_to_ocr: bool,
+) -> _PreparsePassOutcome:
+    del force
+    pdf_path = Path(pdf_path_str)
+    cache_dir = Path(cache_dir_str)
+    doc_id = DocId(pdf_path.stem)
+    raw = pdf_path.read_bytes()
+    file_sha = compute_sha256(raw)
+
+    if pdf_path.stem.startswith("scanned_") and not do_ocr:
+        pages = [
+            ExtractedRawPage(page_number=1, markdown="<!-- image -->", parser_used="docling"),
+            ExtractedRawPage(page_number=2, markdown="", parser_used="docling"),
+        ]
+        if defer_sparse_to_ocr and _is_sparse_document(pages):
+            return _PreparsePassOutcome(
+                result=PreparseDocumentResult(
+                    doc_id=doc_id,
+                    source_path=pdf_path_str,
+                    status="parsed",
+                    file_sha256=file_sha,
+                    page_count=len(pages),
+                ),
+                needs_ocr=True,
+            )
+    else:
+        tag = f"ocr(b={batch_size})" if do_ocr else f"digital(b={batch_size})"
+        pages = [
+            ExtractedRawPage(
+                page_number=1,
+                markdown=f"{tag} page 1 content for {doc_id} with sufficient text length.",
+                parser_used="docling",
+            ),
+            ExtractedRawPage(
+                page_number=2,
+                markdown=f"{tag} page 2 content for {doc_id} with sufficient text length.",
+                parser_used="docling",
+            ),
+        ]
+
+    cache = DiskCachedPdfExtractor(cache_dir, allow_fallback=False)
+    cache._write_cached(cache._cache_path(file_sha), doc_id=doc_id, file_sha256=file_sha, pages=pages)
+    return _PreparsePassOutcome(
+        result=PreparseDocumentResult(
+            doc_id=doc_id,
+            source_path=pdf_path_str,
+            status="parsed",
+            file_sha256=file_sha,
+            page_count=len(pages),
+            ocr_used=do_ocr,
+        )
+    )
+
+
 class TestParallelPreparseAndHnswHelpers:
     def test_preparse_skips_cached_without_invoking_worker_and_preserves_order(
         self, tmp_path: Path
@@ -1869,6 +1932,82 @@ class TestParallelPreparseAndHnswHelpers:
                 continue_on_error=True,
                 worker_fn=_picklable_preparse_stub,
             )
+
+    def test_preparse_two_pass_auto_ocr_defers_only_scanned_pdfs_and_respects_modes(
+        self, tmp_path: Path
+    ) -> None:
+        digital = tmp_path / "digital_report.pdf"
+        scanned = tmp_path / "scanned_filing.pdf"
+        digital.write_bytes(b"%PDF-digital")
+        scanned.write_bytes(b"%PDF-scanned")
+
+        # 1. AUTO mode: digital parsed in Pass 1 (do_ocr=False), scanned deferred to Pass 2 (do_ocr=True)
+        cache_auto = tmp_path / "cache_auto"
+        progress_auto: list[str] = []
+        report_auto = preparse_pdfs(
+            [digital, scanned],
+            cache_auto,
+            workers=2,
+            ocr_mode=DoclingOcrMode.AUTO,
+            batch_size=16,
+            on_progress=progress_auto.append,
+            pass_worker_fn=_picklable_two_pass_stub,
+        )
+        assert report_auto.ocr_mode == DoclingOcrMode.AUTO
+        assert report_auto.batch_size == 16
+        assert report_auto.parsed_documents == 2
+        assert report_auto.ocr_documents == 1
+        assert [str(d.doc_id) for d in report_auto.documents] == [
+            "digital_report",
+            "scanned_filing",
+        ]
+        assert report_auto.documents[0].ocr_used is False
+        assert report_auto.documents[1].ocr_used is True
+        assert any("Pass 2 OCR" in line for line in progress_auto)
+        assert any("(OCR)" in line for line in progress_auto)
+
+        cache_reader = DiskCachedPdfExtractor(cache_auto, allow_fallback=False)
+        digital_pages = cache_reader._load_cached(
+            cache_reader._cache_path(compute_sha256(digital.read_bytes()))
+        )
+        scanned_pages = cache_reader._load_cached(
+            cache_reader._cache_path(compute_sha256(scanned.read_bytes()))
+        )
+        assert digital_pages is not None and "digital(b=16)" in digital_pages[0].markdown
+        assert scanned_pages is not None and "ocr(b=16)" in scanned_pages[0].markdown
+
+        # 2. OFF mode: never runs OCR even on scanned PDFs
+        cache_off = tmp_path / "cache_off"
+        report_off = preparse_pdfs(
+            [digital, scanned],
+            cache_off,
+            workers=1,
+            ocr_mode=DoclingOcrMode.OFF,
+            batch_size=8,
+            pass_worker_fn=_picklable_two_pass_stub,
+        )
+        assert report_off.ocr_documents == 0
+        assert all(not d.ocr_used for d in report_off.documents)
+
+        # 3. ON mode: runs OCR in single pass for every PDF
+        cache_on = tmp_path / "cache_on"
+        report_on = preparse_pdfs(
+            [digital, scanned],
+            cache_on,
+            workers=1,
+            ocr_mode=DoclingOcrMode.ON,
+            batch_size=12,
+            pass_worker_fn=_picklable_two_pass_stub,
+        )
+        assert report_on.ocr_documents == 2
+        assert all(d.ocr_used for d in report_on.documents)
+
+    def test_is_sparse_document_threshold(self) -> None:
+        dense = ExtractedRawPage(page_number=1, markdown="x" * 80, parser_used="docling")
+        sparse = ExtractedRawPage(page_number=2, markdown="<!-- image -->", parser_used="docling")
+        assert _is_sparse_document([]) is False
+        assert _is_sparse_document([dense, sparse]) is False  # exactly 50% -> not > 50%
+        assert _is_sparse_document([sparse, sparse, dense]) is True  # 66.7% > 50%
 
     def test_strip_hnsw_index_ddl_removes_only_hnsw_creation(self) -> None:
         schema_path = Path(__file__).resolve().parents[1] / "sql" / "schema.sql"
