@@ -14,8 +14,10 @@ import uvicorn
 
 from hardened_doc_rag.config import AppSettings
 from hardened_doc_rag.corpus import (
+    DEFAULT_PREPARSE_BATCH_SIZE,
     HNSW_VECTOR_INDEX_NAME,
     Corpus,
+    DoclingOcrMode,
     HnswIndexMode,
     ParserUnavailableError,
     PdfReadFailure,
@@ -315,9 +317,28 @@ def preparse(
         typer.Option(
             "--workers",
             min=1,
-            help="Number of parallel CPU worker processes for Docling parsing.",
+            help="Number of parallel worker processes for Docling parsing.",
         ),
     ] = max(1, min(4, os.cpu_count() or 1)),
+    ocr: Annotated[
+        DoclingOcrMode,
+        typer.Option(
+            "--ocr",
+            help=(
+                "OCR strategy: auto (two-pass: fast digital pass, then OCR only scanned PDFs), "
+                "on (OCR every PDF), or off (never run OCR)."
+            ),
+        ),
+    ] = DoclingOcrMode.AUTO,
+    batch_size: Annotated[
+        int,
+        typer.Option(
+            "--batch-size",
+            min=1,
+            max=64,
+            help="Docling layout/table/OCR batch size per worker (16 is safe on 15-24GB GPUs).",
+        ),
+    ] = DEFAULT_PREPARSE_BATCH_SIZE,
     recursive: Annotated[
         bool,
         typer.Option(
@@ -370,6 +391,8 @@ def preparse(
             workers=workers,
             force=force,
             continue_on_error=continue_on_error,
+            ocr_mode=ocr,
+            batch_size=batch_size,
             on_progress=lambda msg: typer.echo(msg, err=True),
         )
     except (ParserUnavailableError, RuntimeError, OSError) as exc:
@@ -386,6 +409,8 @@ def preparse(
         }
         if doc.file_sha256 is not None:
             entry["file_sha256"] = str(doc.file_sha256)
+        if doc.ocr_used:
+            entry["ocr_used"] = True
         if doc.error is not None:
             entry["error"] = doc.error
         documents_payload.append(entry)
@@ -396,8 +421,11 @@ def preparse(
     summary: dict[str, Any] = {
         "cache_dir": report.cache_dir,
         "workers": report.workers,
+        "ocr_mode": report.ocr_mode.value,
+        "batch_size": report.batch_size,
         "total_documents": report.total_documents,
         "parsed_documents": report.parsed_documents,
+        "ocr_documents": report.ocr_documents,
         "cached_documents": report.cached_documents,
         "failed_documents": report.failed_documents,
         "total_pages": report.total_pages,
