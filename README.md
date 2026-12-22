@@ -8,6 +8,7 @@ Fault-tolerant PDF RAG system evaluated against `Salesforce/UniDoc-Bench`. It ru
 - [CONTEXT.md](CONTEXT.md) defines the domain glossary.
 - [docs/adr/](docs/adr/) holds active architecture decision records.
 - [docs/TESTING.md](docs/TESTING.md) describes unit tests, PostgreSQL integration tests, the live verification harness, and mechanical gates.
+- [docs/DEPLOY_GCP.md](docs/DEPLOY_GCP.md) covers GCP Cloud Run and Cloud SQL bootstrap, database migration, and automated release deployments.
 
 ## Local development
 
@@ -56,6 +57,17 @@ docker compose --profile app up --build
 ```
 
 The `app` service builds `Dockerfile`, connects to `postgres:5432`, loads `.env` if present, and exposes port `8000` (override with `APP_PORT`).
+
+## Deploy to GCP (Cloud Run + Cloud SQL)
+
+Automated deployment to Cloud Run, Cloud SQL for PostgreSQL 16, Artifact Registry, and Secret Manager runs in `.github/workflows/deploy.yml`. Complete the one-time GCP and GitHub Actions setup in [docs/DEPLOY_GCP.md](docs/DEPLOY_GCP.md), then push a `release/vX.Y` branch to run quality gates, build and push the container image, deploy to Cloud Run, and verify `/healthz`:
+
+```bash
+git checkout -b release/v0.1
+git push -u origin release/v0.1
+```
+
+You can also trigger a manual redeploy of `main` or any `release/**` branch from **Actions > Deploy to GCP Cloud Run** (`workflow_dispatch`).
 
 ## Deploy to Neon and Cloudflare Containers
 
