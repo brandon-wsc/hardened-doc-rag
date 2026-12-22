@@ -1,0 +1,110 @@
+name: Deploy to GCP Cloud Run
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "src/**"
+      - "sql/**"
+      - ".chainlit/**"
+      - ".github/workflows/deploy-gcp.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-gcp-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_PROJECT_ID: hardened-doc-rag-bwsc
+  GCP_REGION: asia-east1
+  AR_REPOSITORY: hardened-doc-rag
+  CLOUD_RUN_SERVICE: hardened-doc-rag
+  CLOUDSQL_INSTANCE: hardened-doc-rag-bwsc:asia-east1:hardened-doc-rag-pg
+  RUNTIME_SA: rag-runner@hardened-doc-rag-bwsc.iam.gserviceaccount.com
+
+jobs:
+  deploy:
+    name: Build & Deploy Cloud Run
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (OIDC WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${{ env.GCP_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/app:${{ github.sha }}
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/app:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ env.CLOUD_RUN_SERVICE }}
+          region: ${{ env.GCP_REGION }}
+          image: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/app:${{ github.sha }}
+          flags: >-
+            --service-account=${{ env.RUNTIME_SA }}
+            --add-cloudsql-instances=${{ env.CLOUDSQL_INSTANCE }}
+            --allow-unauthenticated
+            --min-instances=0
+            --max-instances=1
+            --cpu=1
+            --memory=1Gi
+            --timeout=300
+            --session-affinity
+            --port=8000
+          env_vars: |
+            OPENAI_BASE_URL=https://openrouter.ai/api/v1
+            LLM_MODEL=deepseek/deepseek-v4.1-flash-1017
+            FALLBACK_LLM_MODELS=deepseek/deepseek-v4.1-flash-1214,qwen/qwen4-35b-a3b
+            EMBEDDING_MODEL=qwen/qwen3-embedding-8b
+            EMBEDDING_DIMENSIONS=1536
+            RERANK_MODEL=cohere/rerank-5-fast
+            SECURE_COOKIES=true
+            PER_SESSION_LIMIT=15
+            PER_SESSION_WINDOW_SECONDS=600
+            DAILY_GLOBAL_BUDGET=150
+            LOGIN_MAX_FAILURES=5
+            LOGIN_FAILURE_WINDOW_SECONDS=300
+          secrets: |
+            DATABASE_URL=DATABASE_URL:latest
+            OPENAI_API_KEY=OPENAI_API_KEY:latest
+            MAGIC_TOKEN=MAGIC_TOKEN:latest
+            ACCESS_PASSWORD=ACCESS_PASSWORD:latest
+            SESSION_SECRET=SESSION_SECRET:latest
+            CHAINLIT_AUTH_SECRET=CHAINLIT_AUTH_SECRET:latest
+
+      - name: Verify live /login
+        run: |
+          URL="${{ steps.deploy.outputs.url }}"
+          echo "Deployed URL: ${URL}"
+          # Cloud Run GFE reserves /healthz, so probe /login externally.
+          curl -fsS --retry 5 --retry-delay 3 -o /dev/null -w "HTTP %{http_code}\n" "${URL}/login"
