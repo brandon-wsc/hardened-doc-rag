@@ -1,0 +1,167 @@
+name: Deploy to GCP Cloud Run
+
+on:
+  push:
+    branches:
+      - "release/**"
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-gcp-cloud-run
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  quality_gate:
+    name: Quality gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
+      - name: Lint (ruff)
+        run: uv run ruff check .
+      - name: Typecheck (basedpyright)
+        run: uv run basedpyright
+      - name: Mechanical boundary lint
+        run: python3 scripts/check-boundaries.py
+      - name: Unit tests (pytest)
+        run: uv run pytest -v -m "not integration"
+
+  deploy:
+    name: Build and deploy to Cloud Run
+    needs: [quality_gate]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Validate deployment variables
+        id: config
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          GCP_ARTIFACT_REPO: ${{ vars.GCP_ARTIFACT_REPO }}
+          GCP_CLOUDSQL_INSTANCE: ${{ vars.GCP_CLOUDSQL_INSTANCE }}
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCP_DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}
+          GCP_SERVICE_NAME: ${{ vars.GCP_SERVICE_NAME }}
+          GCP_MIN_INSTANCES: ${{ vars.GCP_MIN_INSTANCES }}
+          GCP_CPU: ${{ vars.GCP_CPU }}
+          GCP_MEMORY: ${{ vars.GCP_MEMORY }}
+        run: |
+          set -euo pipefail
+
+          missing=()
+          for name in \
+            GCP_PROJECT_ID \
+            GCP_REGION \
+            GCP_ARTIFACT_REPO \
+            GCP_CLOUDSQL_INSTANCE \
+            GCP_WIF_PROVIDER \
+            GCP_DEPLOY_SA; do
+            if [ -z "${!name:-}" ]; then
+              missing+=("$name")
+            fi
+          done
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub repository variables: ${missing[*]}"
+            exit 1
+          fi
+
+          service_name="${GCP_SERVICE_NAME:-hardened-doc-rag}"
+          min_instances="${GCP_MIN_INSTANCES:-0}"
+          cpu="${GCP_CPU:-1}"
+          memory="${GCP_MEMORY:-1Gi}"
+          image_base="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_ARTIFACT_REPO}/${service_name}"
+
+          {
+            echo "service_name=${service_name}"
+            echo "min_instances=${min_instances}"
+            echo "cpu=${cpu}"
+            echo "memory=${memory}"
+            echo "image_base=${image_base}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Configure Artifact Registry Docker auth
+        env:
+          GCP_REGION: ${{ vars.GCP_REGION }}
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.config.outputs.image_base }}:${{ github.sha }}
+            ${{ steps.config.outputs.image_base }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          service: ${{ steps.config.outputs.service_name }}
+          region: ${{ vars.GCP_REGION }}
+          image: ${{ steps.config.outputs.image_base }}:${{ github.sha }}
+          env_vars: |
+            OPENAI_BASE_URL=https://openrouter.ai/api/v1
+            LLM_MODEL=deepseek/deepseek-v4.1-flash-1017
+            EMBEDDING_MODEL=qwen/qwen3-embedding-8b
+            EMBEDDING_DIMENSIONS=1536
+            RERANK_MODEL=cohere/rerank-5-fast
+            MIN_RERANK_SCORE=0.15
+            SECURE_COOKIES=true
+            PER_SESSION_LIMIT=15
+            PER_SESSION_WINDOW_SECONDS=600
+            DAILY_GLOBAL_BUDGET=150
+            LOGIN_MAX_FAILURES=5
+            LOGIN_FAILURE_WINDOW_SECONDS=300
+          secrets: |
+            DATABASE_URL=hardened-doc-rag-database-url:latest
+            OPENAI_API_KEY=hardened-doc-rag-openai-api-key:latest
+            MAGIC_TOKEN=hardened-doc-rag-magic-token:latest
+            ACCESS_PASSWORD=hardened-doc-rag-access-password:latest
+            SESSION_SECRET=hardened-doc-rag-session-secret:latest
+            CHAINLIT_AUTH_SECRET=hardened-doc-rag-chainlit-auth-secret:latest
+          flags: >-
+            --port=8000
+            --allow-unauthenticated
+            --max-instances=1
+            --min-instances=${{ steps.config.outputs.min_instances }}
+            --cpu=${{ steps.config.outputs.cpu }}
+            --memory=${{ steps.config.outputs.memory }}
+            --timeout=300
+            --session-affinity
+            --add-cloudsql-instances=${{ vars.GCP_CLOUDSQL_INSTANCE }}
+
+      - name: Verify service health
+        env:
+          SERVICE_URL: ${{ steps.deploy.outputs.url }}
+        run: curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "${SERVICE_URL}/healthz"
