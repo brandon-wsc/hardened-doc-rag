@@ -1583,7 +1583,7 @@ class TestCorpusReranking:
         assert isinstance(outcome, RefusedOutcome)
         assert outcome.reason == RefusalReason.LOW_RERANK_SCORE
         assert "0.0300" in outcome.refusal_message
-        assert "0.05" in outcome.refusal_message
+        assert "0.15" in outcome.refusal_message
         assert provider.stream_calls == 0
         assert len(pool.captured_sql) == 2
         assert pool.captured_sql[0] == "SET LOCAL hnsw.iterative_scan = relaxed_order"

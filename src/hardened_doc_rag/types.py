@@ -236,7 +236,7 @@ class RelevanceThresholds:
     min_dense_similarity: float = 0.38
     lexical_rescue_dense_floor: float = 0.22
     lexical_rescue_min_bm25: float = 0.28
-    min_rerank_score: float = 0.05
+    min_rerank_score: float = 0.15
 
     def passes(self, max_dense_similarity: float, max_bm25_score: float) -> bool:
         passes_dense = max_dense_similarity >= self.min_dense_similarity

@@ -70,14 +70,17 @@ _QUERY_VLM_SYSTEM_PROMPT = (
 )
 
 _VLM_SYSTEM_PROMPT = (
-    "You extract visual data from PDF pages for a financial and technical RAG index. "
-    "Extract all charts, graphs, plots, diagrams, infographics, and embedded visual tables "
-    "as concise, structured Markdown. Format numeric series (bar, line, grouped, or pie charts) "
-    "as Markdown pipe tables with clear headers, figure/chart titles, axis labels/units, "
-    "legend entries, exact data point values or percentages, and key callouts. "
+    "You extract visual data from PDF pages for a multi-domain RAG index. "
+    "Extract all charts, graphs, plots, diagrams, infographics, embedded visual tables, "
+    "and any readable text embedded inside images (such as journal covers, ISSN/edition metadata, "
+    "posters, flyers, schedules, signs, forms, or screenshots) as concise, structured Markdown. "
+    "Format numeric series (bar, line, grouped, or pie charts) as Markdown pipe tables with clear "
+    "headers, figure/chart titles, axis labels/units, legend entries, exact data point values or "
+    "percentages, and key callouts. "
     "Do not transcribe ordinary body paragraphs already in the page text. "
-    "If the page contains only decorative logos, headers, footers, or blank space with no "
-    "informational chart, figure, or visual data, reply with exactly: NO_VISUAL_DATA"
+    "Reply with exactly NO_VISUAL_DATA only if the page contains solely purely decorative logos, "
+    "borders, headers, footers, blank space, or text-free photographs with no informational chart, "
+    "figure, or readable image text."
 )
 
 
@@ -563,7 +566,10 @@ class OpenAIVisionDescriber:
                 "content": [
                     {
                         "type": "text",
-                        "text": f"Extract all visual chart and figure data from page {page_number}.",
+                        "text": (
+                            f"Extract all visual chart, figure, and readable embedded-image text "
+                            f"data from page {page_number}."
+                        ),
                     },
                     {
                         "type": "image_url",

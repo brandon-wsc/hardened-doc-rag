@@ -453,6 +453,15 @@ class TestDeterministicRefusalGate:
         assert isinstance(passed_fallback, GroundedEvidence)
         assert passed_fallback.chunks == fallback
 
+    def test_default_min_rerank_score_calibrated_for_full_corpus(self) -> None:
+        from hardened_doc_rag.config import AppSettings
+        from hardened_doc_rag.providers import _VLM_SYSTEM_PROMPT
+
+        assert RelevanceThresholds().min_rerank_score == pytest.approx(0.15)
+        assert AppSettings(_env_file=None).min_rerank_score == pytest.approx(0.15)  # type: ignore[call-arg]
+        assert "readable text embedded inside images" in _VLM_SYSTEM_PROMPT
+        assert "NO_VISUAL_DATA" in _VLM_SYSTEM_PROMPT
+
 
 class TestCitedAnswerValidation:
     def test_rejects_hallucinated_page_citation(self) -> None:
