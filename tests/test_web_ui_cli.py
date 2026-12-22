@@ -1098,6 +1098,24 @@ class TestCliHelpers:
         assert items[1].doc_id == DocId("good")
         assert items[1].raw_bytes == b"%PDF-good"
 
+    def test_iter_pdf_sources_yields_read_failure_for_zero_byte_pdf(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        empty_pdf = tmp_path / "empty.pdf"
+        empty_pdf.write_bytes(b"")
+        readable = tmp_path / "good.pdf"
+        readable.write_bytes(b"%PDF-good")
+
+        items = list(iter_pdf_sources([empty_pdf, readable], domain="healthcare"))
+
+        assert len(items) == 2
+        assert isinstance(items[0], PdfReadFailure)
+        assert items[0].doc_id == DocId("empty")
+        assert isinstance(items[0].cause, ValueError)
+        assert "raw_bytes must be non-empty" in str(items[0].cause)
+        assert isinstance(items[1], PdfSource)
+        assert items[1].doc_id == DocId("good")
+
     def test_cli_ingest_writes_failures_manifest_and_emits_progress_to_stderr(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -116,15 +116,16 @@ def iter_pdf_sources(
         doc_id = DocId(pdf_file.stem)
         try:
             raw_bytes = pdf_file.read_bytes()
-        except OSError as exc:
+            source = PdfSource(
+                doc_id=doc_id,
+                domain=domain_id,
+                raw_bytes=raw_bytes,
+                source_name=pdf_file.name,
+            )
+        except (OSError, ValueError) as exc:
             yield PdfReadFailure(doc_id=doc_id, cause=exc)
             continue
-        yield PdfSource(
-            doc_id=doc_id,
-            domain=domain_id,
-            raw_bytes=raw_bytes,
-            source_name=pdf_file.name,
-        )
+        yield source
 
 
 def load_pdf_sources(

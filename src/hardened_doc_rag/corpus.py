@@ -17,6 +17,7 @@ import multiprocessing
 import os
 import re
 import struct
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence, Sized
@@ -471,7 +472,7 @@ class DocumentIngestStatus:
 @dataclass(frozen=True, slots=True)
 class PdfReadFailure:
     doc_id: DocId
-    cause: OSError
+    cause: OSError | ValueError
 
 
 def _format_exception(exc: Exception) -> str:
@@ -1851,11 +1852,14 @@ def preparse_pdfs(
     )
 
 
+_PYMUPDF_RENDER_LOCK = threading.Lock()
+
+
 def _render_pdf_page_png(raw_bytes: bytes, page_number: int, *, dpi: int = 150) -> bytes:
-    """Render a 1-indexed PDF page to PNG bytes using PyMuPDF."""
+    """Render a 1-indexed PDF page to PNG bytes using PyMuPDF (serialized; MuPDF is not thread-safe)."""
     import pymupdf
 
-    with pymupdf.open(stream=raw_bytes, filetype="pdf") as doc:
+    with _PYMUPDF_RENDER_LOCK, pymupdf.open(stream=raw_bytes, filetype="pdf") as doc:
         if page_number < 1 or page_number > len(doc):
             raise ValueError(f"Page {page_number} out of range (1..{len(doc)})")
         pix = doc[page_number - 1].get_pixmap(dpi=dpi)
