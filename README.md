@@ -91,7 +91,7 @@ Non-secret defaults (`OPENAI_BASE_URL`, `LLM_MODEL`, `EMBEDDING_MODEL`, `EMBEDDI
 
 ## Deploy to GCP (Cloud Run + Cloud SQL)
 
-GitHub Actions CD (`.github/workflows/deploy-gcp.yml`) builds `Dockerfile`, pushes to Artifact Registry (`asia-east1-docker.pkg.dev/hardened-doc-rag-bwsc/hardened-doc-rag/app`), and deploys to Cloud Run (`hardened-doc-rag`) on pushes to `main` using keyless Workload Identity Federation (OIDC).
+GitHub Actions CD (`.github/workflows/deploy-gcp.yml`) builds `Dockerfile`, pushes to Artifact Registry (`asia-east1-docker.pkg.dev/hardened-doc-rag-bwsc/hardened-doc-rag/app`), and deploys to Cloud Run (`hardened-doc-rag`) on pushes to `release/v*` branches (or manual `workflow_dispatch`) using keyless Workload Identity Federation (OIDC).
 
 - **Database:** Cloud SQL PostgreSQL 16 (`hardened-doc-rag-pg`, `pgvector` enabled) mounted via the Cloud SQL Auth Proxy Unix socket (`/cloudsql/hardened-doc-rag-bwsc:asia-east1:hardened-doc-rag-pg`).
 - **Secrets:** `DATABASE_URL`, `OPENAI_API_KEY`, `MAGIC_TOKEN`, `ACCESS_PASSWORD`, `SESSION_SECRET`, and `CHAINLIT_AUTH_SECRET` are stored in GCP Secret Manager and mounted at runtime by `rag-runner`.

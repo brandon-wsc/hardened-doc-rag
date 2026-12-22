@@ -2,15 +2,7 @@ name: Deploy to GCP Cloud Run
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "Dockerfile"
-      - "pyproject.toml"
-      - "uv.lock"
-      - "src/**"
-      - "sql/**"
-      - ".chainlit/**"
-      - ".github/workflows/deploy-gcp.yml"
+    branches: ["release/v*"]
   workflow_dispatch:
 
 concurrency:
