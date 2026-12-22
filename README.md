@@ -67,7 +67,7 @@ git checkout -b release/v0.1
 git push -u origin release/v0.1
 ```
 
-You can also trigger a manual redeploy of any ref from **Actions > Deploy to GCP Cloud Run** (`workflow_dispatch`).
+You can also trigger a manual redeploy of `main` or any `release/**` branch from **Actions > Deploy to GCP Cloud Run** (`workflow_dispatch`).
 
 ## Deploy to Neon and Cloudflare Containers
 

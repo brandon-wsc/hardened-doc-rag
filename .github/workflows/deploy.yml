@@ -12,7 +12,6 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   quality_gate:
@@ -39,6 +38,9 @@ jobs:
     needs: [quality_gate]
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Validate deployment variables
         id: config
@@ -131,18 +133,7 @@ jobs:
           region: ${{ vars.GCP_REGION }}
           image: ${{ steps.config.outputs.image_base }}:${{ github.sha }}
           env_vars: |
-            OPENAI_BASE_URL=https://openrouter.ai/api/v1
-            LLM_MODEL=deepseek/deepseek-v4.1-flash-1017
-            EMBEDDING_MODEL=qwen/qwen3-embedding-8b
-            EMBEDDING_DIMENSIONS=1536
-            RERANK_MODEL=cohere/rerank-5-fast
-            MIN_RERANK_SCORE=0.15
             SECURE_COOKIES=true
-            PER_SESSION_LIMIT=15
-            PER_SESSION_WINDOW_SECONDS=600
-            DAILY_GLOBAL_BUDGET=150
-            LOGIN_MAX_FAILURES=5
-            LOGIN_FAILURE_WINDOW_SECONDS=300
           secrets: |
             DATABASE_URL=hardened-doc-rag-database-url:latest
             OPENAI_API_KEY=hardened-doc-rag-openai-api-key:latest
