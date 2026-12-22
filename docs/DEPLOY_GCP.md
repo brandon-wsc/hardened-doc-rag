@@ -244,7 +244,7 @@ git checkout -b release/v0.1
 git push -u origin release/v0.1
 ```
 
-The workflow runs the `quality_gate` job (`ruff`, `basedpyright`, `scripts/check-boundaries.py`, and unit tests), builds and pushes the `linux/amd64` container image tagged with `${GITHUB_SHA}` and `latest`, deploys the revision to Cloud Run, and checks `GET /healthz`.
+The workflow runs the `quality_gate` job (`ruff`, `basedpyright`, `scripts/check-boundaries.py`, and unit tests), builds and pushes the `linux/amd64` container image tagged with `${GITHUB_SHA}` and `latest`, deploys the revision to Cloud Run, and checks `GET /login` (Cloud Run's Google Frontend reserves `/healthz`).
 
 To redeploy `main` or an existing `release/**` branch without pushing a new commit, open **Actions > Deploy to GCP Cloud Run** in GitHub and select **Run workflow** (`workflow_dispatch`). The WIF provider condition restricts OIDC deployment tokens to `main` and `release/**`.
 

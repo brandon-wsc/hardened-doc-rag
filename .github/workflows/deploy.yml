@@ -155,4 +155,6 @@ jobs:
       - name: Verify service health
         env:
           SERVICE_URL: ${{ steps.deploy.outputs.url }}
-        run: curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "${SERVICE_URL}/healthz"
+        run: |
+          # Cloud Run GFE reserves /healthz, so probe /login externally.
+          curl -fsS --retry 5 --retry-delay 3 --retry-all-errors -o /dev/null -w "HTTP %{http_code}\n" "${SERVICE_URL}/login"
