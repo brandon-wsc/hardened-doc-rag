@@ -1,6 +1,51 @@
 # hardened-doc-rag
 
-Fault-tolerant PDF RAG system evaluated against `Salesforce/UniDoc-Bench`. It runs on Python 3.11-3.13 (`uv`), FastAPI with Pydantic v2, PostgreSQL (`pgvector` and `tsvector`), native OpenAI-compatible SDK calls, and Chainlit mounted at `/chat`.
+Production-grade, fault-tolerant PDF RAG system evaluated at **70,000-page scale** against `Salesforce/UniDoc-Bench` (all 8 domains: 6,435 PDFs, 70,027 pages, 95,468 chunks). Built with Python 3.11-3.13 (`uv`), FastAPI + Pydantic v2, PostgreSQL 16 (`pgvector` `halfvec(1536)` + `tsvector`), native OpenAI-compatible SDKs (no LangChain / LlamaIndex / PydanticAI), and Chainlit mounted at `/chat`.
+
+## Why this repo exists
+
+Most RAG demos optimize the happy path on 5 clean PDFs. This project focuses on **unhappy-path engineering** measured with reproducible ablations and an independent judge model (`mistralai/mistral-large-4-0`):
+
+- **Quarantine before indexing:** Corrupted, empty, garbled, malformed-table, or duplicate pages route to `doc_staging` (`QUARANTINED`) with a reason. A composite PostgreSQL foreign key enforces that quarantined pages can never enter `document_chunks`.
+- **Table- & context-preserving chunking:** Atomic Markdown pipe tables are never split mid-table, bound with hierarchical heading breadcrumbs, preceding captions/units, and trailing footnotes (`_pending_headings` avoids BM25 over-fragmentation).
+- **Two-stage retrieval with deterministic refusal:** Dynamic unmaterialized PostgreSQL hybrid RRF (`halfvec(1536)` HNSW + length-normalized `ts_rank_cd(..., 1 | 32)`) -> pre-LLM bi-encoder gate -> `cohere/rerank-5-fast` -> post-rerank cross-encoder gate (`min_rerank_score=0.15`) -> dominant-doc `±1` adjacent-page expansion.
+- **Fault-tolerant structured streaming:** Native `chat.completions` strict JSON Schema with incremental `"answer"` token streaming, runaway whitespace breaker, bounded self-healing retries with sampling perturbation, TTFT/chunk/total deadlines, circuit breaker, and fallback model hedging.
+- **Multimodal PDFs at scale:** Ingest-time VLM extraction (tables + embedded text) rescues chart/cover pages before quarantine; query-time VLM reads up to 3 top-ranked 180 DPI visual pages strictly after the refusal gate.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    PDF["PDF Corpus (Docling / PyMuPDF)"] --> VLM["Ingest-Time VLM (Charts & Text)"]
+    VLM --> Gate["Inspect & MinHash LSH Dedup"]
+    Gate -->|bad / dup| Q["doc_staging (QUARANTINED)"]
+    Gate -->|clean| C["Table-Preserving Chunker"]
+    C --> DB[("PostgreSQL 16 (halfvec HNSW + tsvector GIN)")]
+    User["User Query (FastAPI SSE / Chainlit)"] --> Hyb["Hybrid RRF + Pre-LLM Gate"]
+    DB --> Hyb
+    Hyb -->|below floor| Refuse["Deterministic Refusal"]
+    Hyb --> Rerank["Cohere Rerank + Post-Rerank Gate (0.15)"]
+    Rerank -->|below floor| Refuse
+    Rerank --> Adj["±1 Adjacent Pages + Query-Time VLM"]
+    Adj --> LLM["Native SDK Stream + Self-Healing Retry"]
+```
+
+## Headline Benchmark Results
+
+Full run history, failure taxonomy, and pixel-verified audit notes live in [docs/RAG_EXPERIMENT_LOG.md](docs/RAG_EXPERIMENT_LOG.md).
+
+| Run | Corpus Scale | Profile | Page Recall@8 | Full-Page Recall@8 | Citation Grounding | Answer Correctness (Raw) | OOD Refusal | Failed Validations | p50 / p95 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| R5 | 24 finance PDFs (79 QAs) | `v1_naive` (dense-only) | 88.6% | 57.0% | 81.0% | 46.8% | 0.0% | 3 | 6.8s / 208.4s |
+| R5 | 24 finance PDFs (79 QAs) | `v2_hybrid_table` | 82.3% | 46.8% | 72.2% | 46.8% | 0.0% | 6 | 6.1s / 22.8s |
+| R5 | 24 finance PDFs (79 QAs) | `v3_hardened` (pre-rerank) | 92.4% | 62.0% | 89.9% | 64.6% | 100.0% | 0 | 7.2s / 19.9s |
+| R16 | 8 domains, 192 PDFs (4,369 chunks) | `v3_hardened` (full stack) | 99.4% | 96.9% | 96.2% | 80.6% | 100.0% | 0 | 11.3s / 21.6s |
+| R18 | 8 domains, 6,435 PDFs (95,468 chunks) | `v3_hardened` (`min_rerank=0.05`) | 96.9% | 91.9% | 93.8% | 76.2% | 70.0% | 2 | 11.8s / 42.6s |
+| R19 | 8 domains, 6,435 PDFs (95,468 chunks) | `v3_hardened` (`min_rerank=0.15`) | **96.9%** | **91.9%** | **95.0%** | **78.1%** | **95.0%** | **0** | **10.9s / 22.7s** |
+
+In R19 (`min_rerank_score=0.15` across all 95,468 chunks), **16/16 (100.0%) Cross-Domain Hard-OOD** queries were refused with **0 failed validations** and **95.0% `table_required` / 92.5% `text_only`** Raw Answer Correctness. The sole OOD leak (`ood_sourdough` in `commerce_manufacturing`) matched a real bread-recipe manual (`6241960`).
+
+At 50k–95k chunks, `halfvec(1536)` HNSW halved index size (`391 MB -> 195 MB` at 50k), cutting filtered hybrid query latency from `51.24 ms -> 18.40 ms` (`-64.1%`) with `0.894 ms` HNSW `Index Scan` on `healthcare` (20,927 chunks).
 
 ## Documentation map
 
